@@ -166,6 +166,203 @@ def fit_affine(src_pts, dst_pts):
 
 
 # --------------------------------------------------------------------------
+# Reference-layer matching (Option C)
+# --------------------------------------------------------------------------
+def _work_crs_for_lon(lon):
+    """Metric working CRS (WGS 84 UTM) for the given longitude."""
+    if lon < 120.0:
+        return QgsCoordinateReferenceSystem("EPSG:32650")
+    if lon >= 126.0:
+        return QgsCoordinateReferenceSystem("EPSG:32652")
+    return QgsCoordinateReferenceSystem("EPSG:32651")
+
+
+def _raw_centroids(layer, key_field=None, limit=None):
+    """[(key, x, y)] feature centroids in the layer's own (raw) coordinates."""
+    feats = list(layer.getFeatures())
+    if limit and len(feats) > limit:
+        step = len(feats) / float(limit)
+        feats = [feats[int(i * step)] for i in range(limit)]
+    out = []
+    for f in feats:
+        g = f.geometry()
+        if g is None or g.isNull() or g.isEmpty():
+            continue
+        c = g.centroid()
+        if c is None or c.isNull():
+            continue
+        p = c.asPoint()
+        if not (math.isfinite(p.x()) and math.isfinite(p.y())):
+            continue
+        if key_field:
+            v = f[key_field]
+            # Normalise so 4621001 (int) and "04621001" (text) compare equal
+            key = None if v is None or str(v) in ("", "NULL") else str(v).strip().lstrip("0")
+        else:
+            key = f.id()
+        out.append((key, p.x(), p.y()))
+    return out
+
+
+def _to_work(pts, src_crs, work_crs):
+    """Transform [(key, x, y)] to the working CRS; drop points that fail."""
+    xf = QgsCoordinateTransform(src_crs, work_crs, QgsProject.instance())
+    out = []
+    for key, x, y in pts:
+        try:
+            p = xf.transform(QgsPointXY(x, y))
+        except Exception:
+            continue
+        if math.isfinite(p.x()) and math.isfinite(p.y()):
+            out.append((key, p.x(), p.y()))
+    return out
+
+
+class _NearestIndex(object):
+    """Nearest-neighbour lookup over reference centroids."""
+
+    def __init__(self, pts):
+        from qgis.core import QgsSpatialIndex
+        self.pts = pts
+        self.idx = QgsSpatialIndex()
+        for i, (_, x, y) in enumerate(pts):
+            f = QgsFeature(i)
+            f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(x, y)))
+            self.idx.addFeature(f)
+
+    def nearest(self, x, y):
+        ids = self.idx.nearestNeighbor(QgsPointXY(x, y), 1)
+        if not ids:
+            return None, float("inf")
+        _, rx, ry = self.pts[ids[0]]
+        return ids[0], math.hypot(rx - x, ry - y)
+
+
+def _median(vals):
+    s = sorted(vals)
+    n = len(s)
+    if n == 0:
+        return float("inf")
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
+def rank_crs_against_reference(layer, ref_layer, extra=()):
+    """Re-label the layer's raw coordinates as each candidate CRS and measure
+    how far its feature centroids land from the reference layer's centroids.
+
+    Returns (work_crs, [dict(label, code, median_m, p90_m, n)]) sorted best first.
+    """
+    wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+    rext = QgsCoordinateTransform(ref_layer.crs(), wgs84, QgsProject.instance()) \
+        .transformBoundingBox(ref_layer.extent())
+    work = _work_crs_for_lon(rext.center().x())
+
+    ref_pts = _to_work(_raw_centroids(ref_layer), ref_layer.crs(), work)
+    if not ref_pts:
+        raise ValueError("Reference layer has no usable geometries.")
+    nn = _NearestIndex(ref_pts)
+    raw = _raw_centroids(layer, limit=400)
+    if not raw:
+        raise ValueError("Selected layer has no usable geometries.")
+
+    cands = list(extra) + list(CRS_CANDIDATES)
+    seen, results = set(), []
+    for label, code in cands:
+        if code in seen:
+            continue
+        seen.add(code)
+        crs = QgsCoordinateReferenceSystem(code)
+        if not crs.isValid():
+            continue
+        try:
+            pts = _to_work(raw, crs, work)
+        except Exception:
+            continue
+        if len(pts) < max(3, len(raw) // 2):
+            continue
+        d = [nn.nearest(x, y)[1] for _, x, y in pts]
+        d = [v for v in d if math.isfinite(v)]
+        if not d:
+            continue
+        ds = sorted(d)
+        results.append({"label": label, "code": code, "n": len(d),
+                        "median_m": _median(d),
+                        "p90_m": ds[min(len(ds) - 1, int(len(ds) * 0.9))]})
+    results.sort(key=lambda r: r["median_m"])
+    return work, results
+
+
+def fit_to_reference(layer, src_crs, ref_layer, work_crs, key_field=None, iterations=5):
+    """Fit an affine (in work_crs metres) mapping the layer onto the reference.
+
+    Pairs are matched by a shared attribute (key_field) when given, otherwise
+    by nearest centroid, re-matched after each fit (ICP-style) with outlier
+    rejection. Returns (fx, fy, residuals_m, n_pairs, method).
+    """
+    if key_field:
+        src_key, ref_key = key_field
+        key_field = src_key
+    else:
+        src_key = ref_key = None
+    src = _to_work(_raw_centroids(layer, src_key), src_crs, work_crs)
+    ref = _to_work(_raw_centroids(ref_layer, ref_key), ref_layer.crs(), work_crs)
+    if len(src) < 3 or len(ref) < 3:
+        raise ValueError("Need at least 3 features in each layer.")
+
+    if key_field:
+        counts = {}
+        for k, _, _ in ref:
+            counts[k] = counts.get(k, 0) + 1
+        rmap = {k: (x, y) for k, x, y in ref if counts[k] == 1 and k not in (None, "")}
+        s_counts = {}
+        for k, _, _ in src:
+            s_counts[k] = s_counts.get(k, 0) + 1
+        pairs = [((x, y), rmap[k]) for k, x, y in src
+                 if k in rmap and s_counts[k] == 1]
+        if len(pairs) < 3:
+            raise ValueError(
+                "Only %d features share a unique '%s' value in both layers;\n"
+                "need at least 3. Try nearest-centroid matching instead."
+                % (len(pairs), key_field))
+        fx, fy, res = fit_affine([p[0] for p in pairs], [p[1] for p in pairs])
+        # One round of outlier rejection (mis-keyed or very different shapes)
+        cut = max(3.0 * _median(res), 50.0)
+        keep = [p for p, r in zip(pairs, res) if r <= cut]
+        if len(keep) >= 3 and len(keep) < len(pairs):
+            fx, fy, res = fit_affine([p[0] for p in keep], [p[1] for p in keep])
+            pairs = keep
+        return fx, fy, res, len(pairs), "attribute '%s'" % key_field
+
+    nn = _NearestIndex(ref)
+    fx, fy = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+    res, pairs = [], []
+    for _ in range(iterations):
+        cand = []
+        for _, x, y in src:
+            tx = fx[0] * x + fx[1] * y + fx[2]
+            ty = fy[0] * x + fy[1] * y + fy[2]
+            i, d = nn.nearest(tx, ty)
+            if i is not None:
+                cand.append(((x, y), i, d))
+        if len(cand) < 3:
+            break
+        # Each reference feature may be claimed only by its closest source feature
+        best = {}
+        for s, i, d in cand:
+            if i not in best or d < best[i][1]:
+                best[i] = (s, d)
+        dists = [d for _, d in best.values()]
+        cut = max(3.0 * _median(dists), 50.0)
+        pairs = [(s, (nn.pts[i][1], nn.pts[i][2])) for i, (s, d) in best.items() if d <= cut]
+        if len(pairs) < 3:
+            break
+        fx, fy, res = fit_affine([p[0] for p in pairs], [p[1] for p in pairs])
+    if len(pairs) < 3:
+        raise ValueError("Could not match at least 3 features to the reference.")
+    return fx, fy, res, len(pairs), "nearest centroid (iterative)"
+
+
+# --------------------------------------------------------------------------
 # Attribute-column detection
 # --------------------------------------------------------------------------
 def _pick_field(fields, exact, contains, exclude=()):
@@ -654,6 +851,54 @@ class ProjectionFinderTab(QWidget):
         fl.addWidget(self.georef_btn)
         ll.addWidget(grp_fit)
 
+        grp_ref = QGroupBox("Option C - Match to Reference Layer")
+        grp_ref.setStyleSheet(GRP_STYLE)
+        rfl = QVBoxLayout(grp_ref)
+        hint_c = QLabel("Use when a correctly placed layer of the same area exists\n"
+                        "(e.g. the official barangay layer). Ranks every CRS by how\n"
+                        "well this layer lines up with it, or fits a correction from\n"
+                        "matched features when no CRS lines up.")
+        hint_c.setStyleSheet("color:#455a64; font-size:11px;")
+        rfl.addWidget(hint_c)
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("Reference:"))
+        self.ref_combo = QComboBox()
+        self.ref_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.ref_combo.setMinimumContentsLength(12)
+        self.ref_combo.setToolTip("Correctly placed layer covering the same area.")
+        r1.addWidget(self.ref_combo, 1)
+        rfl.addLayout(r1)
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("Match by:"))
+        self.key_combo = QComboBox()
+        self.key_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.key_combo.setMinimumContentsLength(12)
+        self.key_combo.setToolTip(
+            "Field present in both layers that identifies the same feature\n"
+            "(e.g. a barangay PSGC code). Nearest centroid is used otherwise.")
+        r2.addWidget(self.key_combo, 1)
+        rfl.addLayout(r2)
+        self.rank_btn = QPushButton("Rank CRS Against Reference")
+        self.rank_btn.setFixedHeight(32)
+        self.rank_btn.setStyleSheet(BTN_RUN)
+        self.rank_btn.setToolTip("Read-only. Tests every candidate CRS against the reference.")
+        self.rank_btn.clicked.connect(self.rank_vs_reference)
+        rfl.addWidget(self.rank_btn)
+        self.align_btn = QPushButton("Align to Reference")
+        self.align_btn.setFixedHeight(32)
+        self.align_btn.setStyleSheet(BTN_EXPORT)
+        self.align_btn.setToolTip(
+            "Fit an affine correction from matched features and apply it in an\n"
+            "edit session. Output takes the reference layer's CRS.")
+        self.align_btn.clicked.connect(self.align_to_reference)
+        rfl.addWidget(self.align_btn)
+        ll.addWidget(grp_ref)
+        self._ref_best = {}
+        self._populate_ref_layers()
+        self.layer_combo.currentIndexChanged.connect(self._populate_key_fields)
+        self.ref_combo.currentIndexChanged.connect(self._populate_key_fields)
+        self._populate_key_fields()
+
         # The left column packs two full option groups plus the layer/basemap
         # controls - taller than it looks, and taller than many laptop screens
         # once the dialog is shrunk. A scroll area lets the window itself go
@@ -737,6 +982,39 @@ class ProjectionFinderTab(QWidget):
             idx = self.layer_combo.findData(current)
             if idx >= 0:
                 self.layer_combo.setCurrentIndex(idx)
+        if hasattr(self, "ref_combo"):
+            self._populate_ref_layers()
+            self._populate_key_fields()
+
+    def _populate_ref_layers(self):
+        current = self.ref_combo.currentData()
+        self.ref_combo.blockSignals(True)
+        self.ref_combo.clear()
+        for lyr in sorted((l for l in QgsProject.instance().mapLayers().values()
+                           if isinstance(l, QgsVectorLayer)),
+                          key=lambda l: l.name().lower()):
+            self.ref_combo.addItem(lyr.name(), lyr.id())
+        if current is not None:
+            idx = self.ref_combo.findData(current)
+            if idx >= 0:
+                self.ref_combo.setCurrentIndex(idx)
+        self.ref_combo.blockSignals(False)
+
+    def _populate_key_fields(self, *args):
+        prj = QgsProject.instance()
+        a = prj.mapLayer(self.layer_combo.currentData() or "")
+        b = prj.mapLayer(self.ref_combo.currentData() or "")
+        current = self.key_combo.currentData()
+        self.key_combo.clear()
+        self.key_combo.addItem("(nearest centroid)", None)
+        if a is not None and b is not None and a.id() != b.id():
+            bnames = {f.name().upper(): f.name() for f in b.fields()}
+            for f in a.fields():
+                if f.name().upper() in bnames:
+                    self.key_combo.addItem(f.name(), (f.name(), bnames[f.name().upper()]))
+        idx = self.key_combo.findData(current)
+        if idx >= 0:
+            self.key_combo.setCurrentIndex(idx)
 
     def _get_selected_layer(self):
         """Resolve the combo's stored ID through QgsProject, so a removed layer
@@ -1186,6 +1464,160 @@ class ProjectionFinderTab(QWidget):
             "-------------------------------------------------------------\n\n%s"
             % (layer.name(), changed, skipped, target.authid(), txt),
             "%s  -  georeferenced, edit session open" % layer.name())
+
+    # ---------------- Option C: match to a reference layer ----------------
+    def _get_ref_layer(self, layer):
+        ref = QgsProject.instance().mapLayer(self.ref_combo.currentData() or "")
+        if ref is None:
+            QMessageBox.warning(self, "No Reference", "Pick a reference layer in Option C.")
+            return None
+        if ref.id() == layer.id():
+            QMessageBox.warning(self, "Same Layer",
+                                "The reference must be a different layer from Step 1.")
+            return None
+        return ref
+
+    def rank_vs_reference(self):
+        layer = self._get_selected_layer()
+        if layer is None:
+            return
+        ref = self._get_ref_layer(layer)
+        if ref is None:
+            return
+        extra = []
+        if layer.crs().isValid():
+            extra.append(("%s (current)" % (layer.crs().authid() or "current CRS"),
+                          layer.crs().authid() or layer.crs().toWkt()))
+        orig = self._original_crs.get(layer.id())
+        if orig is not None and orig.isValid() and orig != layer.crs():
+            extra.append(("%s (original)" % (orig.authid() or "original CRS"),
+                          orig.authid() or orig.toWkt()))
+        try:
+            work, results = rank_crs_against_reference(layer, ref, extra)
+        except Exception as exc:
+            self._log("RANK ERROR:\n%s" % exc, "%s  -  ranking failed" % layer.name())
+            return
+        if not results:
+            self._log("RANK AGAINST REFERENCE:\nNo candidate CRS could transform this layer.",
+                      "%s  -  no CRS fits" % layer.name())
+            return
+
+        best = results[0]
+        self._ref_best[layer.id()] = best["code"]
+        out = ("RANK AGAINST REFERENCE: %s\n"
+               "Metric: distance from each feature centroid to the nearest reference\n"
+               "centroid, in metres (%s). Lower is better.\n\n"
+               "   Median     P90   CRS\n" % (ref.name(), work.authid()))
+        for r in results[:12]:
+            out += "  %s%8.0f %8.0f   %s\n" % (
+                "->" if r is best else "  ", r["median_m"], r["p90_m"], r["label"])
+        m = best["median_m"]
+        if m < 30:
+            verdict = ("VERDICT: %s lines up with the reference.\n"
+                       "Next: select it in Option A -> Preview -> Confirm & Assign CRS."
+                       % best["code"])
+        elif m < 400:
+            verdict = ("VERDICT: Close but not exact (median %.0f m). The best CRS gets the\n"
+                       "layer to the right place, but a residual shift/scale remains - typical\n"
+                       "of a datum mix-up, a hand-shifted layer, or a generalised copy.\n"
+                       "Next: Click 'Align to Reference' (uses %s as the starting CRS)."
+                       % (m, best["code"]))
+        else:
+            verdict = ("VERDICT: No known CRS lines up (best median %.0f m).\n"
+                       "Next: Click 'Align to Reference' - it fits a correction from matched\n"
+                       "features. Choose a 'Match by' code field if both layers have one."
+                       % m)
+        out += "\n" + verdict
+        out += ("\n\nNote: centroids of simplified/generalised polygons differ slightly from\n"
+                "the originals, so a few tens of metres can remain even with the right CRS.")
+        self._log(out, "%s  -  best vs reference: %s (median %.0f m)"
+                  % (layer.name(), best["code"], m))
+
+    def align_to_reference(self):
+        layer = self._get_selected_layer()
+        if layer is None:
+            return
+        ref = self._get_ref_layer(layer)
+        if ref is None:
+            return
+        src_code = self._ref_best.get(layer.id())
+        src_crs = QgsCoordinateReferenceSystem(src_code) if src_code else layer.crs()
+        if not src_crs.isValid():
+            QMessageBox.warning(self, "No CRS",
+                                "Run 'Rank CRS Against Reference' first, or assign a CRS.")
+            return
+        wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+        try:
+            rext = QgsCoordinateTransform(ref.crs(), wgs84, QgsProject.instance()) \
+                .transformBoundingBox(ref.extent())
+            work = _work_crs_for_lon(rext.center().x())
+            fx, fy, res, n, method = fit_to_reference(
+                layer, src_crs, ref, work, self.key_combo.currentData())
+        except Exception as exc:
+            self._log("ALIGN ERROR:\n%s" % exc, "%s  -  alignment failed" % layer.name())
+            return
+
+        rms = (sum(r * r for r in res) / len(res)) ** 0.5
+        sx = math.hypot(fx[0], fy[0])
+        sy = math.hypot(fx[1], fy[1])
+        rot = math.degrees(math.atan2(fy[0], fx[0]))
+
+        if QMessageBox.question(
+                self, "Apply Alignment?",
+                "Fitted from %d matched features (%s).\n\n"
+                "RMS error : %.1f m\nScale X/Y : %.5f / %.5f\nRotation  : %.4f°\n\n"
+                "Apply to '%s' in an edit session (output CRS: %s)?"
+                % (n, method, rms, sx, sy, rot, layer.name(), ref.crs().authid()),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+            self._log("ALIGN (not applied):\n  Pairs: %d  RMS: %.1f m  Scale: %.5f/%.5f  Rot: %.4f°"
+                      % (n, rms, sx, sy, rot), "%s  -  alignment not applied" % layer.name())
+            return
+
+        if not layer.startEditing():
+            QMessageBox.critical(self, "Cannot Edit Layer",
+                                 "'%s' could not be put into edit mode." % layer.name())
+            return
+        to_work = QgsCoordinateTransform(src_crs, work, QgsProject.instance())
+        to_ref = QgsCoordinateTransform(work, ref.crs(), QgsProject.instance())
+        qt = QTransform(fx[0], fy[0], fx[1], fy[1], fx[2], fy[2])
+        layer.beginEditCommand("Align to reference (Option C)")
+        changed = skipped = 0
+        for feat in list(layer.getFeatures()):
+            g = QgsGeometry(feat.geometry())
+            if g.isNull() or g.isEmpty():
+                skipped += 1
+                continue
+            try:
+                g.transform(to_work)
+                g.transform(qt)
+                g.transform(to_ref)
+            except Exception:
+                skipped += 1
+                continue
+            layer.changeGeometry(feat.id(), g)
+            changed += 1
+        layer.setCrs(ref.crs())
+        layer.endEditCommand()
+        layer.triggerRepaint()
+        self._zoom_to(layer)
+
+        self._log(
+            "ALIGNED TO REFERENCE (edit session - not yet saved):\n"
+            "  Layer         : %s\n"
+            "  Reference     : %s\n"
+            "  Source CRS    : %s (interpretation of the raw coordinates)\n"
+            "  Output CRS    : %s\n"
+            "  Matching      : %s, %d pairs\n"
+            "  RMS error     : %.1f m\n"
+            "  Scale X / Y   : %.5f / %.5f\n"
+            "  Rotation      : %.4f°\n"
+            "  Features      : %d changed, %d skipped\n\n"
+            "Save Edits via Toggle Editing to keep, or Discard Edits + 'Revert CRS' to undo.\n"
+            "Remaining differences after alignment are shape differences (simplified or\n"
+            "redrawn boundaries), which no CRS or transform can fix."
+            % (layer.name(), ref.name(), src_crs.authid(), ref.crs().authid(),
+               method, n, rms, sx, sy, rot, changed, skipped),
+            "%s  -  aligned to %s (RMS %.1f m)" % (layer.name(), ref.name(), rms))
 
     # ---------------- Option A: apply / undo ----------------
     def assign_crs(self):
