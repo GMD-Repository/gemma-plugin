@@ -1,9 +1,9 @@
 {
-  "version": "1.0.12-r1122",
-  "tag": "r1122",
-  "releaseDate": "2026-11-11",
+  "version": "1.0.12-r1125",
+  "tag": "r1125",
+  "releaseDate": "2026-12-01",
   "repositoryUrl": "https://gemma-plugin.vercel.app/gemma-beta.xml",
-  "downloadUrl": "https://github.com/GMD-Repository/gemma-plugin-preview/releases/download/r1122/gemma-plugin-r1122.zip",
-  "releaseUrl": "https://github.com/GMD-Repository/gemma-plugin-preview/releases/tag/r1122",
-  "changelogUrl": "https://gemma-plugin.vercel.app/changelog/r1122"
+  "downloadUrl": "https://github.com/GMD-Repository/gemma-plugin-preview/releases/download/r1125/gemma-plugin-r1125.zip",
+  "releaseUrl": "https://github.com/GMD-Repository/gemma-plugin-preview/releases/tag/r1125",
+  "changelogUrl": "https://gemma-plugin.vercel.app/changelog/r1125"
 }
