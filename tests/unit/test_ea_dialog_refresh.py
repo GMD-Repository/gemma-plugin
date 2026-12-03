@@ -291,8 +291,8 @@ class TestEADialogRefresh(unittest.TestCase):
         mock_msgbox.information.assert_called_once()
 
     @patch("references.create_enumeration_area.dialog.QMessageBox")
-    def test_fill_missing_hh_count_proportional_scaling_to_parent_hhcount(self, mock_msgbox):
-        """Verify that fill_missing_hh_count proportionally scales building point counts to match parent hhcount and sets bldg_count."""
+    def test_fill_missing_hh_count_uses_direct_sum_without_scaling(self, mock_msgbox):
+        """Verify that fill_missing_hh_count directly sums est_hhcount and point counts per EA without scaling to hhcount."""
         from references.create_enumeration_area.dialog import EALauncherDialog
         from qgis.core import QgsVectorLayer, QgsField, QgsFeature, QgsGeometry, QgsPointXY
         from qgis.PyQt.QtCore import QVariant
@@ -368,19 +368,11 @@ class TestEADialogRefresh(unittest.TestCase):
         self.assertEqual(len(updated_feats), 2)
 
         feat_by_ean = {f.attribute("ean"): f for f in updated_feats}
-        # 204 * 302 / 310 = 198.748 -> 199
-        self.assertEqual(float(feat_by_ean["001000"].attribute("hh_count")), 199.0)
+        self.assertEqual(float(feat_by_ean["001000"].attribute("hh_count")), 204.0)
         self.assertEqual(int(feat_by_ean["001000"].attribute("bldg_count")), 2)
 
-        # 106 * 302 / 310 = 103.251 -> 103
-        self.assertEqual(float(feat_by_ean["002000"].attribute("hh_count")), 103.0)
+        self.assertEqual(float(feat_by_ean["002000"].attribute("hh_count")), 106.0)
         self.assertEqual(int(feat_by_ean["002000"].attribute("bldg_count")), 1)
-
-        # Total sum matches parent hhcount 302.0
-        self.assertEqual(
-            float(feat_by_ean["001000"].attribute("hh_count")) + float(feat_by_ean["002000"].attribute("hh_count")),
-            302.0
-        )
         mock_dlg.generate_preview.assert_called_once()
         mock_msgbox.information.assert_called_once()
 
@@ -503,8 +495,8 @@ class TestEADialogRefresh(unittest.TestCase):
         self.assertEqual(int(updated_feats[0].attribute("bldg_count")), 3)
 
     @patch("references.create_enumeration_area.dialog.QMessageBox")
-    def test_fill_missing_hh_count_scales_to_match_hhcount_for_split_sub_eas(self, mock_msgbox):
-        """Verify that sub-EAs with parent hhcount 320 and building sums (67, 96 = 163) strictly scale to sum to 320."""
+    def test_fill_missing_hh_count_direct_sum_and_points_for_split_sub_eas(self, mock_msgbox):
+        """Verify that sub-EAs receive exact total est_hhcount in hh_count and total points in bldg_count."""
         from references.create_enumeration_area.dialog import EALauncherDialog
         from qgis.core import QgsVectorLayer, QgsField, QgsFeature, QgsGeometry, QgsPointXY
         from qgis.PyQt.QtCore import QVariant
@@ -559,9 +551,8 @@ class TestEADialogRefresh(unittest.TestCase):
         bldg_layer.dataProvider().addAttributes([QgsField("est_hhcount", QVariant.Double)])
         bldg_layer.updateFields()
 
-        # 109 building points in Sub-EA 1 with total est_hhcount = 67.0
+        # 67 building points in Sub-EA 1 with total est_hhcount = 67.0
         bldgs = []
-        # 67 points with 1.0, 42 points with 0.0 (fallback to 1.0 in delineation, or suppose 67.0 total)
         for i in range(67):
             pt = QgsFeature(bldg_layer.fields())
             pt.setAttribute("est_hhcount", 1.0)
@@ -592,14 +583,13 @@ class TestEADialogRefresh(unittest.TestCase):
         self.assertEqual(len(updated_feats), 2)
 
         feat_by_new_ean = {f.attribute("new_ean"): f for f in updated_feats}
-        hh1 = float(feat_by_new_ean["002000"].attribute("hh_count"))
-        hh2 = float(feat_by_new_ean["001000"].attribute("hh_count"))
-
-        # Quotas: 67 * 320 / 163 = 131.53 -> 132, 96 * 320 / 163 = 188.46 -> 188
-        self.assertEqual(hh1, 132.0)
-        self.assertEqual(hh2, 188.0)
-        # Total strictly equals parent hhcount 320.0
-        self.assertEqual(hh1 + hh2, 320.0)
+        self.assertEqual(float(feat_by_new_ean["002000"].attribute("hh_count")), 67.0)
+        self.assertEqual(int(feat_by_new_ean["002000"].attribute("bldg_count")), 67)
+        self.assertEqual(float(feat_by_new_ean["001000"].attribute("hh_count")), 96.0)
+        self.assertEqual(int(feat_by_new_ean["001000"].attribute("bldg_count")), 96)
+        # Baseline fields remain untouched
+        self.assertEqual(float(feat_by_new_ean["002000"].attribute("hhcount")), 320.0)
+        self.assertEqual(int(feat_by_new_ean["002000"].attribute("bldgcount")), 274)
 
     def test_create_ea_subtabs_structure_and_separation(self):
         """Verify that Tab 2 has two dedicated sub-tabs with separated preview and log widgets."""

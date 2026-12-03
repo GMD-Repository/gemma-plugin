@@ -1376,15 +1376,15 @@ class EALauncherDialog(QDialog):
         inputs_layout.setContentsMargins(8, 8, 8, 8)
         inputs_layout.setSpacing(8)
 
-        # Row 1: Sub-row for Auto-detect Layers and Fill missing hhcount
+        # Row 1: Sub-row for Auto-detect Layers and Fill hh and bldg count
         inputs_btn_layout = QHBoxLayout()
         self.detect_btn = QPushButton("Auto-detect Layers")
         self.detect_btn.setToolTip("Scan current QGIS project layers and auto-select matching layers.")
         self.detect_btn.clicked.connect(self.auto_detect_layers)
         inputs_btn_layout.addWidget(self.detect_btn)
 
-        self.fill_missing_btn = QPushButton("Fill missing hh_count")
-        self.fill_missing_btn.setToolTip("Compute and populate missing EA hh_count values from building points within each EA polygon.")
+        self.fill_missing_btn = QPushButton("Fill hh and bldg count")
+        self.fill_missing_btn.setToolTip("Compute and populate EA hh_count and bldg_count values from building points within each EA polygon.")
         self.fill_missing_btn.clicked.connect(self.fill_missing_hh_count)
         inputs_btn_layout.addWidget(self.fill_missing_btn)
         inputs_layout.addLayout(inputs_btn_layout)
@@ -1749,15 +1749,15 @@ class EALauncherDialog(QDialog):
         merge_inputs_layout.setContentsMargins(8, 8, 8, 8)
         merge_inputs_layout.setSpacing(8)
 
-        # Row 1: Sub-row for Auto-detect Layers and Fill missing hhcount
+        # Row 1: Sub-row for Auto-detect Layers and Fill hh and bldg count
         merge_inputs_btn_layout = QHBoxLayout()
         self.merge_detect_btn = QPushButton("Auto-detect Layers")
         self.merge_detect_btn.setToolTip("Scan current QGIS project layers and auto-select matching layers.")
         self.merge_detect_btn.clicked.connect(self.auto_detect_layers)
         merge_inputs_btn_layout.addWidget(self.merge_detect_btn)
 
-        self.merge_fill_missing_btn = QPushButton("Fill missing hh_count")
-        self.merge_fill_missing_btn.setToolTip("Compute and populate missing EA hh_count values from building points within each EA polygon.")
+        self.merge_fill_missing_btn = QPushButton("Fill hh and bldg count")
+        self.merge_fill_missing_btn.setToolTip("Compute and populate EA hh_count and bldg_count values from building points within each EA polygon.")
         self.merge_fill_missing_btn.clicked.connect(self.fill_missing_hh_count)
         merge_inputs_btn_layout.addWidget(self.merge_fill_missing_btn)
         merge_inputs_layout.addLayout(merge_inputs_btn_layout)
@@ -2577,7 +2577,7 @@ class EALauncherDialog(QDialog):
         return "EA Unknown"
 
     def fill_missing_hh_count(self):
-        """Populate hh_count and bldg_count in the EA layer from building points inside each EA using delineation logic."""
+        """Populate hh_count and bldg_count in the EA layer from total est_hhcount and point count per EA."""
         prev_ea_layer = self._safe_get_layer(self.prev_ea_combo) or self._safe_get_layer(getattr(self, 'merge_prev_ea_combo', None))
         bldg_layer = self._safe_get_layer(self.bldg_combo) or self._safe_get_layer(getattr(self, 'merge_bldg_combo', None))
         if not prev_ea_layer or not bldg_layer:
@@ -2593,11 +2593,14 @@ class EALauncherDialog(QDialog):
         hh_field = None
         bldg_count_field = None
         for i in range(prev_fields.count()):
-            name_lower = prev_fields.at(i).name().lower()
+            fname = prev_fields.at(i).name()
+            name_lower = fname.lower()
             if name_lower == "hh_count":
-                hh_field = prev_fields.at(i).name()
-            elif name_lower in ["bldg_count", "bldgcount"]:
-                bldg_count_field = prev_fields.at(i).name()
+                hh_field = fname
+            elif name_lower == "bldg_count":
+                bldg_count_field = fname
+            elif name_lower == "bldgcount" and bldg_count_field is None:
+                bldg_count_field = fname
 
         if not hh_field:
             QMessageBox.critical(
@@ -2621,7 +2624,7 @@ class EALauncherDialog(QDialog):
         ea_index = QgsSpatialIndex(prev_ea_layer.getFeatures())
         ea_by_id = {feat.id(): feat for feat in prev_ea_layer.getFeatures()}
 
-        # Map EA feature id -> total building count and total HH count from buildings inside it
+        # Map EA feature id -> total building count and total est_hhcount from buildings inside it
         building_fields = bldg_layer.fields()
         bldg_hh_idx = -1
         for i in range(building_fields.count()):
@@ -2636,14 +2639,27 @@ class EALauncherDialog(QDialog):
             )
             return
 
+        bldg_to_ea_transform = None
+        if (
+            bldg_layer.crs().isValid()
+            and prev_ea_layer.crs().isValid()
+            and bldg_layer.crs() != prev_ea_layer.crs()
+        ):
+            bldg_to_ea_transform = QgsCoordinateTransform(
+                bldg_layer.crs(), prev_ea_layer.crs(), QgsProject.instance().transformContext()
+            )
+
         bldg_counts = {feat_id: 0 for feat_id in ea_by_id.keys()}
         hh_updates = {feat_id: 0.0 for feat_id in ea_by_id.keys()}
 
-        # Build a spatial lookup for buildings matching delineation Phase 2 logic
+        # Sum est_hhcount and count building points per EA
         for bldg_feat in bldg_layer.getFeatures():
             geom = bldg_feat.geometry()
             if geom is None or geom.isEmpty():
                 continue
+            if bldg_to_ea_transform is not None:
+                geom = QgsGeometry(geom)
+                geom.transform(bldg_to_ea_transform)
             candidate_eas = ea_index.intersects(geom.boundingBox())
             for ea_id in candidate_eas:
                 ea_feat = ea_by_id.get(ea_id)
@@ -2677,95 +2693,10 @@ class EALauncherDialog(QDialog):
             )
             return
 
-        # Check for base hhcount field (parent EA candidate baseline) and parent grouping field
-        base_hh_field = None
-        for i in range(prev_fields.count()):
-            name_lower = prev_fields.at(i).name().lower()
-            if name_lower in ["hhcount", "original_hhcount", "household", "household_count", "pop", "population", "new_hhcount", "hh_cnt"]:
-                base_hh_field = prev_fields.at(i).name()
-                break
-
-        parent_code_field = None
-        for i in range(prev_fields.count()):
-            name_lower = prev_fields.at(i).name().lower()
-            if name_lower in ["code", "parent_ean", "parent_code", "orig_code", "original_code", "orig_ean", "ean", "ea_code", "name"]:
-                parent_code_field = prev_fields.at(i).name()
-                break
-
-        bgy_field = None
-        for i in range(prev_fields.count()):
-            name_lower = prev_fields.at(i).name().lower()
-            if name_lower in ["barangay", "bgy", "brgy", "bgy_code", "barangay_code", "bgy_name", "barangay_name"]:
-                bgy_field = prev_fields.at(i).name()
-                break
-
-        # Group all EA features by parent key to proportionally scale sub-EAs
-        groups = {}
-        for ea_id, feat in ea_by_id.items():
-            base_hh = None
-            if base_hh_field:
-                val = feat.attribute(base_hh_field)
-                try:
-                    if val is not None and str(val).strip() not in ("", "NULL", "None"):
-                        base_hh = float(val)
-                except (TypeError, ValueError):
-                    base_hh = None
-
-            p_code = ""
-            if parent_code_field:
-                p_code = str(feat.attribute(parent_code_field) or "").strip()
-
-            bgy_val = ""
-            if bgy_field:
-                bgy_val = str(feat.attribute(bgy_field) or "").strip()
-
-            if p_code:
-                group_key = f"{bgy_val}_{p_code}"
-            elif base_hh is not None and base_hh > 0:
-                group_key = f"{bgy_val}_{base_hh:.2f}"
-            else:
-                group_key = f"single_{ea_id}"
-
-            if group_key not in groups:
-                groups[group_key] = {"base_hh": base_hh, "ea_ids": []}
-            elif groups[group_key]["base_hh"] is None and base_hh is not None:
-                groups[group_key]["base_hh"] = base_hh
-            groups[group_key]["ea_ids"].append(ea_id)
-
-        # Apply proportional scaling (Solution 2 - Largest Remainder / Hare-Niemeyer method)
-        # Guarantees that the sum of sub-EA hh_count strictly equals base hhcount
-        final_hh_updates = {}
-        for group in groups.values():
-            ea_ids = group["ea_ids"]
-            base_hh = group["base_hh"]
-            raw_sum = sum(hh_updates.get(eid, 0.0) for eid in ea_ids)
-
-            if base_hh is not None and base_hh > 0:
-                target_total = int(round(base_hh))
-                if raw_sum > 0:
-                    quotas = [(hh_updates.get(eid, 0.0) * target_total) / raw_sum for eid in ea_ids]
-                    int_parts = [int(math.floor(q)) for q in quotas]
-                    remainder = target_total - sum(int_parts)
-
-                    fractions = [(quotas[i] - int_parts[i], i) for i in range(len(ea_ids))]
-                    fractions.sort(key=lambda x: x[0], reverse=True)
-
-                    for r in range(min(remainder, len(ea_ids))):
-                        int_parts[fractions[r][1]] += 1
-
-                    for i, eid in enumerate(ea_ids):
-                        final_hh_updates[eid] = float(int_parts[i])
-                else:
-                    quotas = [target_total / len(ea_ids)] * len(ea_ids)
-                    int_parts = [int(math.floor(q)) for q in quotas]
-                    remainder = target_total - sum(int_parts)
-                    for r in range(min(remainder, len(ea_ids))):
-                        int_parts[r] += 1
-                    for i, eid in enumerate(ea_ids):
-                        final_hh_updates[eid] = float(int_parts[i])
-            else:
-                for eid in ea_ids:
-                    final_hh_updates[eid] = float(round(hh_updates.get(eid, 0.0)))
+        final_hh_updates = {
+            ea_id: float(round(hh_updates.get(ea_id, 0.0)))
+            for ea_id in ea_by_id.keys()
+        }
 
         # Write values back to the EA layer
         if not prev_ea_layer.isEditable():
