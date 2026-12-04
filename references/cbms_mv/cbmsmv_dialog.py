@@ -3181,6 +3181,9 @@ class CbmsmvDialog(QDialog):
             ("copy_geometry_to_coordinates", "Copy the geometry and paste it into the longitude and latitude columns", copy_geom_ic),
             ("update_datafiles_coordinates", "Update Datafile's Coordinates", update_coord_ic),
             ("update_point_geometry", "Update point geometry using sf_longitude and sf_latitude", update_geom_ic),
+            ("update_values_by_expression", "Update Values by Expression", update_coord_ic),
+            ("move_point_on_canvas", "Move Point on Canvas", update_geom_ic),
+            ("add_justification", "Add Justification", copy_geom_ic),
         ]
 
         suggested_entries = []
@@ -3392,6 +3395,18 @@ class CbmsmvDialog(QDialog):
                 )
             elif act_id == "update_point_geometry" or ("update" in act_text and ("geometry" in act_text or "sf_longitude" in act_text)):
                 self._on_update_point_geometry(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "update_values_by_expression" or ("expression" in act_text):
+                self._on_update_values_by_expression(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "move_point_on_canvas" or ("move point" in act_text):
+                self._on_move_point_on_canvas(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "add_justification" or ("justification" in act_text):
+                self._on_add_justification(
                     layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
                 )
             else:
@@ -4475,6 +4490,103 @@ class CbmsmvDialog(QDialog):
         if btn_update_selected:
             btn_update_selected.setText("Apply Fix Action")
             btn_update_selected.setEnabled(False)
+
+    def _on_update_values_by_expression(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Prompt for a QGIS expression and target column, then apply to selected/checked rows."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        if not is_valid_qobject(table):
+            return
+
+        from .cbms_mv_fix.update_values_by_expression_fix import update_values_by_expression
+        res = update_values_by_expression(self, layer, table)
+        if res and res.get("cancelled"):
+            return
+
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+
+    def _on_move_point_on_canvas(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Select checked point(s) on Building Points layer, zoom to them, and activate Vertex Tool."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        if not is_valid_qobject(table):
+            return
+
+        from .cbms_mv_fix.move_point_on_canvas_fix import move_point_on_canvas
+        move_point_on_canvas(self, layer, table)
+
+    def _on_add_justification(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Prompt for a justification reason and append '[Justified: <val_id>] <reason>' to sf_remarks."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        if not is_valid_qobject(table):
+            return
+
+        from .cbms_mv_fix.add_justification_fix import add_justification
+        res = add_justification(self, layer, table)
+        if res and res.get("cancelled"):
+            return
+
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
 
     def _on_deduplicate_features(
         self,

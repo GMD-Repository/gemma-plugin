@@ -46,6 +46,13 @@ from .gmd_scripts.cbms_mv.mv_2027_hp_4a_geom__invalid import mv_2027_hp_4a_geom_
 from .gmd_scripts.cbms_mv.mv_2027_hp_4a_ea_geocode__invalid import mv_2027_hp_4a_ea_geocode__invalid
 from .gmd_scripts.cbms_mv.mv_2027_hp_1b_1101_longitude__invalid import mv_2027_hp_1b_1101_longitude__invalid
 from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_geocode__missing import mv_2027_hp_4c_1101_geocode__missing
+from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_region_code_invalid import mv_2027_hp_4c_1101_region_code_invalid
+from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_province_code_invalid import mv_2027_hp_4c_1101_province_code_invalid
+from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_city_mun_code_invalid import mv_2027_hp_4c_1101_city_mun_code_invalid
+from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_barangay_code_invalid import mv_2027_hp_4c_1101_barangay_code_invalid
+from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_ean_code_invalid import mv_2027_hp_4c_1101_ean_code_invalid
+from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_bsn_code_invalid import mv_2027_hp_4c_1101_bsn_code_invalid
+from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_geom_invalid import mv_2027_hp_4c_1101_geom_invalid
 #from .gmd_scripts.gsheet_csv import
 
 class GmdPipelineProvider(QgsProcessingProvider):
@@ -102,6 +109,13 @@ class GmdPipelineProvider(QgsProcessingProvider):
         self.addAlgorithm(mv_2027_hp_4a_ea_geocode__invalid())
         self.addAlgorithm(mv_2027_hp_1b_1101_longitude__invalid())
         self.addAlgorithm(mv_2027_hp_4c_1101_geocode__missing())
+        self.addAlgorithm(mv_2027_hp_4c_1101_region_code_invalid())
+        self.addAlgorithm(mv_2027_hp_4c_1101_province_code_invalid())
+        self.addAlgorithm(mv_2027_hp_4c_1101_city_mun_code_invalid())
+        self.addAlgorithm(mv_2027_hp_4c_1101_barangay_code_invalid())
+        self.addAlgorithm(mv_2027_hp_4c_1101_ean_code_invalid())
+        self.addAlgorithm(mv_2027_hp_4c_1101_bsn_code_invalid())
+        self.addAlgorithm(mv_2027_hp_4c_1101_geom_invalid())
 
     def id(self):
         return 'gmd_pipeline'
