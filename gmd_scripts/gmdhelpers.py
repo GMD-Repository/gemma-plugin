@@ -124,14 +124,47 @@ def export_features_to_sink(alg, parameters, param_name, context, fields, wkb_ty
 
     feature_list = features.getFeatures() if hasattr(features, "getFeatures") else features
 
+    # Automatically disregard features justified specifically for this validation rule:
+    # checks sf_remarks / remarks / df_remarks for `[justified: <alg.name()>]` (case-insensitive).
+    rule_id = ""
+    if hasattr(alg, "name") and callable(alg.name):
+        try:
+            rule_id = str(alg.name() or "").strip().lower()
+        except Exception:
+            rule_id = ""
+    justification_tag = f"[justified: {rule_id}]" if rule_id.startswith("mv_") else ""
+    remarks_indices = []
+    if justification_tag and fields is not None:
+        for i in range(fields.count()):
+            if fields.at(i).name().lower() in ("sf_remarks", "remarks", "df_remarks"):
+                remarks_indices.append(i)
+
     count = 0
+    skipped_justified = 0
     for f in feature_list:
         if feedback and feedback.isCanceled():
             break
+        if justification_tag and remarks_indices:
+            is_justified = False
+            for r_idx in remarks_indices:
+                try:
+                    r_val = f.attribute(r_idx)
+                    if r_val is not None and r_val != NULL and justification_tag in str(r_val).lower():
+                        is_justified = True
+                        break
+                except Exception:
+                    pass
+            if is_justified:
+                skipped_justified += 1
+                continue
         sink.addFeature(f, QgsFeatureSink.FastInsert)
         count += 1
 
     if feedback:
+        if skipped_justified > 0:
+            feedback.pushInfo(
+                f"Disregarded {skipped_justified} justified feature(s) matching '{justification_tag}'."
+            )
         feedback.pushInfo(f"Result: {count} feature(s) written to output sink '{param_name}'.")
 
     return {param_name: dest_id}
@@ -843,5 +876,40 @@ def load_cbms_csv_to_layer(csv_path: str, layer_name: str = "cbms_csv_table", ad
         QgsProject.instance().addMapLayer(layer)
 
     return layer
+
+
+def exclude_justified(layer, rule_id: str, context=None, feedback=None):
+    """
+    Opt-in filter for reviewable CBMS MV checks: removes features whose `sf_remarks` / `remarks`
+    column contains `[Justified: <rule_id>]` (case-insensitive).
+    """
+    if layer is None or not rule_id:
+        return layer
+
+    remarks_field = None
+    if hasattr(layer, "fields") and layer.fields() is not None:
+        for fld in layer.fields():
+            if fld.name().lower() in ("sf_remarks", "remarks"):
+                remarks_field = fld.name()
+                break
+
+    if not remarks_field:
+        return layer
+
+    safe_rule_id = str(rule_id).strip().lower().replace("'", "''")
+    tag_literal = f"[justified: {safe_rule_id}]"
+    expr = f'strpos(lower(coalesce("{remarks_field}", \'\')), \'{tag_literal}\') = 0'
+
+    ensure_processing_initialized()
+    return processing.run(
+        "native:extractbyexpression",
+        {
+            "INPUT": layer,
+            "EXPRESSION": expr,
+            "OUTPUT": "memory:",
+        },
+        context=context,
+        feedback=feedback,
+    )["OUTPUT"]
 
 

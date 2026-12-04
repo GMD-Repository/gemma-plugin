@@ -57,6 +57,25 @@ CBMS_MV_FIX_ACTIONS: Dict[str, Dict[str, Any]] = {
         "icon": "mActionDeleteSelectedFeatures.svg",
         "aliases": ["delete_features", "delete_selected", "soft_delete"],
     },
+    "update_values_by_expression": {
+        "label": "Update Values by Expression",
+        "icon": "mActionCalculateField.svg",
+        "aliases": [
+            "update_by_expression",
+            "expression_update",
+            "calculate_by_expression",
+        ],
+    },
+    "move_point_on_canvas": {
+        "label": "Move Point on Canvas",
+        "icon": "mActionMoveVertex.svg",
+        "aliases": ["move_point", "move_points", "vertex_tool"],
+    },
+    "add_justification": {
+        "label": "Add Justification",
+        "icon": "mActionEditNote.svg",
+        "aliases": ["justify", "justify_features", "justify_cluster"],
+    },
 }
 
 
@@ -143,13 +162,18 @@ CBMS_MV_CATEGORIES: Dict[str, Dict[str, str]] = {
 def get_rule_category(val_id: str) -> str:
     """
     Extract the error category key from a validation rule ID.
-    Follows the suffix convention: mv_...__<check_type> (e.g., '__missing' -> 'missing').
+    Follows the suffix convention: mv_...__<check_type> (e.g., '__missing' -> 'missing'),
+    with fallback for single-underscore suffixes (e.g., '_invalid' -> 'invalid').
     """
     if "__" in val_id:
         suffix = val_id.split("__")[-1].strip().lower()
         if suffix in CBMS_MV_CATEGORIES:
             return suffix
         return suffix
+    clean_id = val_id.strip().lower()
+    for cat_key in CBMS_MV_CATEGORIES:
+        if clean_id.endswith(f"_{cat_key}"):
+            return cat_key
     return "other"
 
 
@@ -208,71 +232,88 @@ def resolve_target_columns(
     return matched
 
 
+# Explicit 8-phase dependency order to minimize error loops:
+#   Phase 1: Cleanup & Deduplication
+#   Phase 2: Missing Links & Geometries
+#   Phase 3: Atomic Geographic Codes
+#   Phase 4: Composite Geocodes & BSN GEOID
+#   Phase 5: Geometry Position & Placement
+#   Phase 6: Sync GeoJSON Coordinates
+#   Phase 7: Cross-Dataset Sync (GeoJSON <-> Form 2 CSV)
+#   Phase 8: Reference Layer Final Audit
+_WORKFLOW_RULE_ORDER: Dict[str, Tuple[int, str]] = {
+    # Phase 1: Cleanup & Deduplication
+    "mv_2027_hp_4c_1101_remarks__invalid": (10, "Phase 1: Cleanup & Deduplication"),
+    "mv_2027_hp_4a_1101_map_uuid__duplicate": (20, "Phase 1: Cleanup & Deduplication"),
+    "mv_2027_hp_4b_1101_longitude__duplicate": (30, "Phase 1: Cleanup & Deduplication"),
+    # Phase 2: Missing Links & Geometries
+    "mv_2027_hp_1a_1101_map_uuid__missing": (40, "Phase 2: Missing Links & Geometries"),
+    "mv_2027_hp_4a_1101_map_uuid__missing": (50, "Phase 2: Missing Links & Geometries"),
+    "mv_2027_hp_4b_1101_geom__missing": (60, "Phase 2: Missing Links & Geometries"),
+    # Phase 3: Atomic Geographic Codes
+    "mv_2027_hp_4c_1101_region_code_invalid": (70, "Phase 3: Atomic Geographic Codes"),
+    "mv_2027_hp_4c_1101_province_code_invalid": (80, "Phase 3: Atomic Geographic Codes"),
+    "mv_2027_hp_4c_1101_city_mun_code_invalid": (90, "Phase 3: Atomic Geographic Codes"),
+    "mv_2027_hp_4c_1101_barangay_code_invalid": (100, "Phase 3: Atomic Geographic Codes"),
+    "mv_2027_hp_4c_1101_ean_code_invalid": (110, "Phase 3: Atomic Geographic Codes"),
+    "mv_2027_hp_4c_1101_bsn_code_invalid": (120, "Phase 3: Atomic Geographic Codes"),
+    # Phase 4: Composite Geocodes & BSN GEOID
+    "mv_2027_hp_4c_1101_geocode__missing": (130, "Phase 4: Composite Geocodes & BSN GEOID"),
+    "mv_2027_hp_4b_1101_bsn_geoid__invalid": (140, "Phase 4: Composite Geocodes & BSN GEOID"),
+    # Phase 5: Geometry Position & Placement
+    "mv_2027_hp_4a_1101_longitude__invalid": (150, "Phase 5: Geometry Position & Placement"),
+    "mv_2027_hp_4a_geom__invalid": (160, "Phase 5: Geometry Position & Placement"),
+    "mv_2027_hp_4a_ea_geocode__invalid": (170, "Phase 5: Geometry Position & Placement"),
+    "mv_2027_hp_4c_1101_geom_invalid": (180, "Phase 5: Geometry Position & Placement"),
+    # Phase 6: Sync GeoJSON Coordinates
+    "mv_2027_hp_4b_1101_longitude__missing": (190, "Phase 6: Sync GeoJSON Coordinates"),
+    "mv_2027_hp_4b_1101_geom__invalid": (200, "Phase 6: Sync GeoJSON Coordinates"),
+    "mv_2027_hp_4b_1101_longitude__invalid": (210, "Phase 6: Sync GeoJSON Coordinates"),
+    # Phase 7: Cross-Dataset Sync (GeoJSON <-> Form 2 CSV)
+    "mv_2027_hp_1a_1101_map_uuid__invalid": (220, "Phase 7: Cross-Dataset Sync"),
+    "mv_2027_hp_1b_1101_longitude__invalid": (230, "Phase 7: Cross-Dataset Sync"),
+    # Phase 8: Reference Layer Final Audit
+    "mv_2027_hp_4a_map_uuid__invalid": (240, "Phase 8: Reference Layer Audit"),
+    "mv_2027_hp_4a_bsn_geoid__invalid": (250, "Phase 8: Reference Layer Audit"),
+}
+
+
 def get_rule_workflow_info(val_id: str, flags: int = 0, status: str = "") -> Tuple[int, str]:
     """
     Return (sort_rank, phase_label) for a map validation rule.
-    Follows the 4-phase dependency resolution pipeline:
-      Phase 1: Duplicates & Retain (Priority 100)
-      Phase 2: Missing Points & Geometries (Priority 200)
-      Phase 3: Spatial Consistency & Coordinates (Priority 300)
-      Phase 4: Identifiers & Geocoding Concatenation (Priority 400)
-      Phase 5: Other Integrity Checks (Priority 500)
+    Follows the 8-phase dependency resolution pipeline to minimize error loops:
+      Phase 1: Cleanup & Deduplication
+      Phase 2: Missing Links & Geometries
+      Phase 3: Atomic Geographic Codes
+      Phase 4: Composite Geocodes & BSN GEOID
+      Phase 5: Geometry Position & Placement
+      Phase 6: Sync GeoJSON Coordinates
+      Phase 7: Cross-Dataset Sync (GeoJSON <-> Form 2 CSV)
+      Phase 8: Reference Layer Final Audit
 
     Strict Flagged-First sorting:
-      1. All flagged rules across Phase 1 -> 5 appear at the top (ranks 1,000,000 - 5,999,999).
-      2. Execution errors (if any) follow flagged rules (ranks 6,000,000 - 9,999,999).
-      3. Clean checks (flags == 0) are placed at the bottom (ranks 10,000,000+),
-         still organized by Phase 1 -> Phase 5.
+      1. All flagged rules across Phases 1 -> 8 appear at the top.
+      2. Execution errors (if any) follow flagged rules.
+      3. Clean checks (flags == 0) are placed at the bottom, still ordered by Phase 1 -> 8.
     """
     clean_id = str(val_id).strip().lower()
 
-    if clean_id in ("mv_2027_hp_1a_1101_map_uuid__missing", "mv_2027_hp_1a_map_uuid__missing") or "hp_1a_1101_map_uuid__missing" in clean_id or "hp_1a_map_uuid__missing" in clean_id:
-        return 0, "Phase 1: Missing Points & Links"
-
-    if "duplicate" in clean_id or "deduplicate" in clean_id:
-        phase_label = "Phase 1: Duplicates & Retain"
-        base_priority = 100
-        if "longitude" in clean_id:
-            sub = 10
-        elif "map_uuid" in clean_id:
-            sub = 20
-        else:
-            sub = 30
-    elif any(k in clean_id for k in ("hp_1a_1101_map_uuid__missing", "hp_1a_map_uuid__missing", "hp_4a_1101_map_uuid__missing", "hp_4a_map_uuid__missing", "missing_point", "geom__missing")) or ("missing" in clean_id and "map_uuid" in clean_id):
-        phase_label = "Phase 2: Missing Points & Links"
-        base_priority = 200
-        if "hp_1a" in clean_id:
-            sub = 10
-        elif "hp_4a" in clean_id:
-            sub = 20
-        else:
-            sub = 30
-    elif any(k in clean_id for k in ("longitude", "latitude", "coord", "geom", "bounds", "outside")) or ("invalid" in clean_id and ("map_uuid" in clean_id or "geom" in clean_id or "longitude" in clean_id)):
-        phase_label = "Phase 3: Spatial Consistency"
-        base_priority = 300
-        if "map_uuid__invalid" in clean_id:
-            sub = 10
-        elif "longitude__invalid" in clean_id or "latitude__invalid" in clean_id:
-            sub = 20
-        elif "geom__invalid" in clean_id:
-            sub = 30
-        elif "ea_geocode__invalid" in clean_id:
-            sub = 40
-        else:
-            sub = 50
-    elif any(k in clean_id for k in ("ea_geocode", "bsn_geoid", "geocode", "bsn")):
-        phase_label = "Phase 4: Geocoding & BSN"
-        base_priority = 400
-        if "ea_geocode" in clean_id:
-            sub = 10
-        elif "bsn_geoid" in clean_id:
-            sub = 20
-        else:
-            sub = 30
+    if clean_id in _WORKFLOW_RULE_ORDER:
+        order_idx, phase_label = _WORKFLOW_RULE_ORDER[clean_id]
+    elif "remarks" in clean_id or "duplicate" in clean_id or "deduplicate" in clean_id:
+        order_idx, phase_label = 35, "Phase 1: Cleanup & Deduplication"
+    elif "missing" in clean_id and ("map_uuid" in clean_id or "geom" in clean_id):
+        order_idx, phase_label = 65, "Phase 2: Missing Links & Geometries"
+    elif any(k in clean_id for k in ("region_code", "province_code", "city_mun_code", "barangay_code", "ean_code", "bsn_code")):
+        order_idx, phase_label = 125, "Phase 3: Atomic Geographic Codes"
+    elif any(k in clean_id for k in ("ea_geocode", "bsn_geoid", "geocode")):
+        order_idx, phase_label = 145, "Phase 4: Composite Geocodes & BSN GEOID"
+    elif "geom" in clean_id:
+        order_idx, phase_label = 185, "Phase 5: Geometry Position & Placement"
+    elif any(k in clean_id for k in ("longitude", "latitude", "coord")):
+        order_idx, phase_label = 215, "Phase 6: Sync GeoJSON Coordinates"
     else:
-        phase_label = "Phase 5: Other Checks"
-        base_priority = 500
-        sub = 50
+        order_idx, phase_label = 290, "Phase 9: Other Checks"
 
     is_error = str(status).strip().lower().startswith(("error", "failed"))
     if flags > 0:
@@ -283,6 +324,6 @@ def get_rule_workflow_info(val_id: str, flags: int = 0, status: str = "") -> Tup
         clean_offset = 10_000_000
 
     flag_penalty = max(0, 9999 - min(int(flags), 9999))
-    sort_rank = clean_offset + (base_priority * 10_000) + (sub * 10_000) + flag_penalty
+    sort_rank = clean_offset + (order_idx * 10_000) + flag_penalty
 
     return sort_rank, phase_label

@@ -13,6 +13,18 @@ from .concatenate_bsn_geoid_fix import concatenate_bsn_geoid, run_fix as _run_bs
 from .copy_geometry_to_coordinates_fix import copy_geometry_to_coordinates, run_fix as _run_copy_fix
 from .update_datafile_coordinates_fix import update_datafile_coordinates, run_fix as _run_update_coord_fix
 from .update_point_geometry_fix import update_point_geometry, run_fix as _run_update_geom_fix
+from .update_values_by_expression_fix import (
+    update_values_by_expression,
+    run_fix as _run_update_expr_fix,
+)
+from .move_point_on_canvas_fix import (
+    move_point_on_canvas,
+    run_fix as _run_move_point_fix,
+)
+from .add_justification_fix import (
+    add_justification,
+    run_fix as _run_add_justification_fix,
+)
 from .common import is_valid_qobject, make_unique_feature_key
 from ..cbms_mv_targets import (
     CBMS_MV_FIX_ACTIONS,
@@ -60,6 +72,21 @@ _DIRECT_FIX_MAP = {
     "update_point_geometry_using_sf_longitude_and_sf_latitude": _run_update_geom_fix,
     "update_coordinates_using_sf_longitude_and_sf_latitude": _run_update_geom_fix,
     "update_geometry_using_sf_longitude_and_sf_latitude": _run_update_geom_fix,
+    "update_values_by_expression": _run_update_expr_fix,
+    "update_by_expression": _run_update_expr_fix,
+    "expression_update": _run_update_expr_fix,
+    "mv_2027_hp_4c_1101_region_code_invalid": _run_update_expr_fix,
+    "mv_2027_hp_4c_1101_province_code_invalid": _run_update_expr_fix,
+    "mv_2027_hp_4c_1101_city_mun_code_invalid": _run_update_expr_fix,
+    "mv_2027_hp_4c_1101_barangay_code_invalid": _run_update_expr_fix,
+    "mv_2027_hp_4c_1101_ean_code_invalid": _run_update_expr_fix,
+    "mv_2027_hp_4c_1101_bsn_code_invalid": _run_update_expr_fix,
+    "move_point_on_canvas": _run_move_point_fix,
+    "move_point": _run_move_point_fix,
+    "move_points": _run_move_point_fix,
+    "add_justification": _run_add_justification_fix,
+    "justify": _run_add_justification_fix,
+    "justify_features": _run_add_justification_fix,
 }
 
 
@@ -70,6 +97,12 @@ def get_fix_handler(val_id: str) -> Optional[Callable]:
     clean = str(val_id).strip().lower()
     if clean in _DIRECT_FIX_MAP:
         return _DIRECT_FIX_MAP[clean]
+    if any(k in clean for k in ("move_point", "vertex_tool")):
+        return _run_move_point_fix
+    if any(k in clean for k in ("justification", "justify")):
+        return _run_add_justification_fix
+    if any(k in clean for k in ("expression", "by_expression", "update_values")):
+        return _run_update_expr_fix
     if "bsn_geoid" in clean:
         return _run_bsn_fix
     if "ea_geocode" in clean:
@@ -103,6 +136,9 @@ __all__ = [
     "copy_geometry_to_coordinates",
     "update_datafile_coordinates",
     "update_point_geometry",
+    "update_values_by_expression",
+    "move_point_on_canvas",
+    "add_justification",
     "get_fix_handler",
     "has_fix",
     "is_valid_qobject",

@@ -112,6 +112,27 @@ from .update_point_geometry_fix import (
     _run_fix_update_point_geometry,
     update_point_geometry,
 )
+from .update_values_by_expression_fix import (
+    FIX_DESCRIPTION as UPDATE_EXPR_FIX_DESCRIPTION,
+    FIX_ID as UPDATE_EXPR_FIX_ID,
+    FIX_NAME as UPDATE_EXPR_FIX_NAME,
+    _run_fix_update_values_by_expression,
+    update_values_by_expression,
+)
+from .move_point_on_canvas_fix import (
+    FIX_DESCRIPTION as MOVE_PT_FIX_DESCRIPTION,
+    FIX_ID as MOVE_PT_FIX_ID,
+    FIX_NAME as MOVE_PT_FIX_NAME,
+    _run_fix_move_point_on_canvas,
+    move_point_on_canvas,
+)
+from .add_justification_fix import (
+    FIX_DESCRIPTION as JUSTIFY_FIX_DESCRIPTION,
+    FIX_ID as JUSTIFY_FIX_ID,
+    FIX_NAME as JUSTIFY_FIX_NAME,
+    _run_fix_add_justification,
+    add_justification,
+)
 
 # ---------------------------------------------------------------------------
 # Fix Metadata Registry & Constants
@@ -149,6 +170,18 @@ FIX_REGISTRY = {
         "name": UPDATE_GEOM_FIX_NAME,
         "description": UPDATE_GEOM_FIX_DESCRIPTION,
     },
+    UPDATE_EXPR_FIX_ID: {
+        "name": UPDATE_EXPR_FIX_NAME,
+        "description": UPDATE_EXPR_FIX_DESCRIPTION,
+    },
+    MOVE_PT_FIX_ID: {
+        "name": MOVE_PT_FIX_NAME,
+        "description": MOVE_PT_FIX_DESCRIPTION,
+    },
+    JUSTIFY_FIX_ID: {
+        "name": JUSTIFY_FIX_NAME,
+        "description": JUSTIFY_FIX_DESCRIPTION,
+    },
 }
 
 FIX_ID = EA_FIX_ID
@@ -174,6 +207,10 @@ FIX_DESCRIPTION_UPDATE_COORD = UPDATE_COORD_FIX_DESCRIPTION
 FIX_ID_UPDATE_GEOM = UPDATE_GEOM_FIX_ID
 FIX_NAME_UPDATE_GEOM = UPDATE_GEOM_FIX_NAME
 FIX_DESCRIPTION_UPDATE_GEOM = UPDATE_GEOM_FIX_DESCRIPTION
+
+FIX_ID_UPDATE_EXPR = UPDATE_EXPR_FIX_ID
+FIX_NAME_UPDATE_EXPR = UPDATE_EXPR_FIX_NAME
+FIX_DESCRIPTION_UPDATE_EXPR = UPDATE_EXPR_FIX_DESCRIPTION
 
 from .delete_selected_features_fix import (
     delete_selected_features,
@@ -206,6 +243,13 @@ _FIX_DISPATCH = {
     "update_point_geometry_using_sf_longitude_and_sf_latitude": _run_fix_update_point_geometry,
     "update_coordinates_using_sf_longitude_and_sf_latitude": _run_fix_update_point_geometry,
     "update_geometry_using_sf_longitude_and_sf_latitude": _run_fix_update_point_geometry,
+    "update_values_by_expression": _run_fix_update_values_by_expression,
+    "update_by_expression": _run_fix_update_values_by_expression,
+    "expression_update": _run_fix_update_values_by_expression,
+    "move_point_on_canvas": _run_fix_move_point_on_canvas,
+    "move_point": _run_fix_move_point_on_canvas,
+    "add_justification": _run_fix_add_justification,
+    "justify": _run_fix_add_justification,
     # Validation IDs
     "mv_2027_hp_4c_1101_geocode__missing": _run_fix_ea_geocode,
     "mv_2027_hp_4c_1101_geocode_missing": _run_fix_ea_geocode,
@@ -254,6 +298,12 @@ def run_fix(
 
     if clean in _FIX_DISPATCH:
         handler = _FIX_DISPATCH[clean]
+    elif any(k in clean for k in ("move_point", "vertex_tool")):
+        handler = _run_fix_move_point_on_canvas
+    elif any(k in clean for k in ("justification", "justify")):
+        handler = _run_fix_add_justification
+    elif any(k in clean for k in ("expression", "by_expression", "update_values")):
+        handler = _run_fix_update_values_by_expression
     elif "bsn_geoid" in clean:
         handler = _run_fix_bsn_geoid
     elif any(k in clean for k in ("update_point_geom", "update_geometry", "sf_longitude", "sf_latitude")):
@@ -309,6 +359,9 @@ __all__ = [
     "FIX_ID_UPDATE_GEOM",
     "FIX_NAME_UPDATE_GEOM",
     "FIX_DESCRIPTION_UPDATE_GEOM",
+    "FIX_ID_UPDATE_EXPR",
+    "FIX_NAME_UPDATE_EXPR",
+    "FIX_DESCRIPTION_UPDATE_EXPR",
     "is_valid_qobject",
     "_normalize_cell_val",
     "_normalize_coordinate",
@@ -340,6 +393,12 @@ __all__ = [
     "update_datafile_coordinates",
     "_run_fix_update_point_geometry",
     "update_point_geometry",
+    "_run_fix_update_values_by_expression",
+    "update_values_by_expression",
+    "_run_fix_move_point_on_canvas",
+    "move_point_on_canvas",
+    "_run_fix_add_justification",
+    "add_justification",
     "run_fix",
     "make_unique_feature_key",
     "extract_feature_unique_key",
