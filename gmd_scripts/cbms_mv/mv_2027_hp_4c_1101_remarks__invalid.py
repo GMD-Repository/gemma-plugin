@@ -1,12 +1,3 @@
-# ***************************************************************************
-# *                                                                         *
-# *   This program is free software; you can redistribute it and/or modify  *
-# *   it under the terms of the GNU General Public License as published by  *
-# *   the Free Software Foundation; either version 2 of the License, or     *
-# *   (at your option) any later version.                                   *
-# *                                                                         *
-# ***************************************************************************
-
 import os
 import json
 import processing
@@ -30,26 +21,29 @@ from qgis.core import (
     QgsGeometry,
     QgsWkbTypes,
     QgsCoordinateReferenceSystem,
+    QgsProviderRegistry,
+    QgsDistanceArea,
+    QgsPointXY,
 )
 from PyQt5.QtGui import QIcon
 from .. import gmdhelpers
 
 
-TARGET_FIELDS = ["sf_bsn_geoid", "sf_bsn"]
-SUGGESTED_FIX = ["concatenate_bsn_geoid"]
 
-class mv_2027_hp_4b_bsn_geoid__invalid(QgsProcessingAlgorithm):
+TARGET_FIELDS = ["sf_remarks"]
+SUGGESTED_FIX = ["delete_selected_features"]
+
+class mv_2027_hp_4c_1101_remarks__invalid(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
-    BASE_LAYER = "BASE_LAYER"
     OUTPUT = "OUTPUT"
 
     def name(self) -> str:
-        return "mv_2027_hp_4b_bsn_geoid__invalid"
+        return "mv_2027_hp_4c_1101_remarks__invalid"
 
     def displayName(self) -> str:
-        return "mv_2027_hp_4b_bsn_geoid__invalid"
+        return "mv_2027_hp_4c_1101_remarks__invalid"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -59,12 +53,12 @@ class mv_2027_hp_4b_bsn_geoid__invalid(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of geotagged points with invalid bsn_geoid or ea_geocode \n \n"
-            "sf_bsn_geoid should not be empty, NULL, or have values that do not match the ea_geocode \n \n"
+            "List of geotagged points with For Deletion or similar remarks\n \n"
+            "Review if the geotagged points should be deleted. Otherwise, remove the \"for deletion\" or similar remarks.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
-
+        
         self.addParameter(
             QgsProcessingParameterFile(
                 self.INPUT_DATA,
@@ -86,19 +80,9 @@ class mv_2027_hp_4b_bsn_geoid__invalid(QgsProcessingAlgorithm):
         )
 
         self.addParameter(
-            QgsProcessingParameterFile(
-                self.BASE_LAYER,
-                "BASE_LAYER (.gpkg file)",
-                behavior=QgsProcessingParameterFile.File,
-                extension="gpkg",
-                optional=False,
-            )
-        )
-
-        self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_4b_bsn_geoid__invalid",
+                "mv_2027_hp_4c_1101_remarks__invalid",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )
@@ -117,7 +101,7 @@ class mv_2027_hp_4b_bsn_geoid__invalid(QgsProcessingAlgorithm):
             "native:extractbyexpression",
             {
                 "INPUT": geojson_data,
-                "EXPRESSION": '"sf_bsn_geoid" IS NULL OR length("sf_bsn_geoid") != 19 OR substr("sf_bsn_geoid", 1, 14) != "sf_ea_geocode"',
+                "EXPRESSION": 'regexp_match(lower("sf_remarks"), \'delet|erase|remove|wrong tag|test\') > 0',
                 "OUTPUT": "memory:",
             },
             context=context,

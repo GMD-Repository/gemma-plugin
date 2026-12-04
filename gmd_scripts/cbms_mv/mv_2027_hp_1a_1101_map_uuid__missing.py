@@ -1,12 +1,3 @@
-# ***************************************************************************
-# *                                                                         *
-# *   This program is free software; you can redistribute it and/or modify  *
-# *   it under the terms of the GNU General Public License as published by  *
-# *   the Free Software Foundation; either version 2 of the License, or     *
-# *   (at your option) any later version.                                   *
-# *                                                                         *
-# ***************************************************************************
-
 import os
 import json
 import processing
@@ -36,10 +27,10 @@ from .. import gmdhelpers
 
 
 
-TARGET_FIELDS = ["sf_map_uuid"]
-SUGGESTED_FIX = ["deduplicate_features", "delete_selected_features"]
+TARGET_FIELDS = ["df_map_uuid", "sf_map_uuid"]
+SUGGESTED_FIX = ["generate_point_geometry"]
 
-class mv_2027_hp_4a_map_uuid__duplicate(QgsProcessingAlgorithm):
+class mv_2027_hp_1a_1101_map_uuid__missing(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
@@ -47,10 +38,10 @@ class mv_2027_hp_4a_map_uuid__duplicate(QgsProcessingAlgorithm):
     OUTPUT = "OUTPUT"
 
     def name(self) -> str:
-        return "mv_2027_hp_4a_map_uuid__duplicate"
+        return "mv_2027_hp_1a_1101_map_uuid__missing"
 
     def displayName(self) -> str:
-        return "mv_2027_hp_4a_map_uuid__duplicate"
+        return "mv_2027_hp_1a_1101_map_uuid__missing"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -60,8 +51,8 @@ class mv_2027_hp_4a_map_uuid__duplicate(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of geotagged points with duplicate map_uuid \n \n"
-            "The map_uuid should be unique\n"
+            "List of CBMS Form 2 datafile without geotagged points\n \n"
+            "Every datafile should have a counterpart geotagged point with the same map_uuid.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
@@ -92,14 +83,14 @@ class mv_2027_hp_4a_map_uuid__duplicate(QgsProcessingAlgorithm):
                 "BASE_LAYER (.gpkg file)",
                 behavior=QgsProcessingParameterFile.File,
                 extension="gpkg",
-                optional=True,
+                optional=False,
             )
         )
 
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_4a_map_uuid__duplicate",
+                "mv_2027_hp_1a_1101_map_uuid__missing",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )
@@ -114,57 +105,28 @@ class mv_2027_hp_4a_map_uuid__duplicate(QgsProcessingAlgorithm):
         geojson_data = gmdhelpers.load_cbms_geojson(self, parameters, self.INPUT_LAYER, context)
         json_data = gmdhelpers.load_cbms_csv(self, parameters, self.INPUT_DATA, context, feedback)
 
-        # 1. Add new column 'n' counting occurrences of map_uuid using native:refactorfields
-        fields_mapping = []
-        for fld in geojson_data.fields():
-            fields_mapping.append({
-                "expression": f'"{fld.name()}"',
-                "length": fld.length(),
-                "name": fld.name(),
-                "precision": fld.precision(),
-                "type": fld.type(),
-            })
-
-        fields_mapping.append({
-            "expression": 'count(1, group_by:="sf_map_uuid")',
-            "length": 0,
-            "name": "n",
-            "precision": 0,
-            "type": 2,  # Integer
-        })
-
-        counted_layer = processing.run(
-            "native:refactorfields",
+        joined_layer = processing.run(
+            "native:joinattributestable",
             {
-                "INPUT": geojson_data,
-                "FIELDS_MAPPING": fields_mapping,
+                "INPUT": json_data,
+                "FIELD": "df_map_uuid",
+                "INPUT_2": geojson_data,
+                "FIELD_2": "sf_map_uuid",
+                "FIELDS_TO_COPY": [],
+                "METHOD": 1,                      # multiple = "first"
+                "DISCARD_NONMATCHING": False,      # LEFT JOIN (keep non-matching json records so sf_map_uuid is NULL)
+                "PREFIX": "",
                 "OUTPUT": "memory:",
             },
             context=context,
             feedback=feedback,
         )["OUTPUT"]
 
-        # 2. Extract rows with more than 1 occurrence
-        filter_expr = '"sf_map_uuid" IS NOT NULL AND trim("sf_map_uuid") != \'\' AND "n" > 1'
-        extracted_layer = processing.run(
+        filtered_layer = processing.run(
             "native:extractbyexpression",
             {
-                "INPUT": counted_layer,
-                "EXPRESSION": filter_expr,
-                "OUTPUT": "memory:",
-            },
-            context=context,
-            feedback=feedback,
-        )["OUTPUT"]
-
-
-        ordered_layer = processing.run(
-            "native:orderbyexpression",
-            {
-                "INPUT": extracted_layer,
-                "EXPRESSION": '"sf_map_uuid"',
-                "ASCENDING": True,
-                "NULLS_FIRST": True,
+                "INPUT": joined_layer,
+                "EXPRESSION": '"sf_map_uuid" IS NULL',
                 "OUTPUT": "memory:",
             },
             context=context,
@@ -172,8 +134,8 @@ class mv_2027_hp_4a_map_uuid__duplicate(QgsProcessingAlgorithm):
         )["OUTPUT"]
 
         final_output = gmdhelpers.select_mv(
-            ordered_layer,
-            ["n", "sf_longitude", "sf_latitude"],
+            filtered_layer,
+            ["df_fid", "df_map_uuid", "sf_map_uuid", "sf_longitude", "sf_latitude", "df_x_current", "df_y_current"],
             context=context,
             feedback=feedback,
         )
@@ -189,6 +151,7 @@ class mv_2027_hp_4a_map_uuid__duplicate(QgsProcessingAlgorithm):
             final_output.getFeatures(),
             feedback,
         )
+
 
     def createInstance(self):
         return self.__class__()

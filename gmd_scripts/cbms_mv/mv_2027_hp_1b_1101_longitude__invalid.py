@@ -33,7 +33,7 @@ from .. import gmdhelpers
 TARGET_FIELDS = ["sf_longitude", "sf_latitude", "df_x_current", "df_y_current", "sf_map_uuid", "df_map_uuid"]
 SUGGESTED_FIX = ["copy_geometry_to_coordinates", "update_datafiles_coordinates"]
 
-class mv_2027_hp_1a_longitude__invalid(QgsProcessingAlgorithm):
+class mv_2027_hp_1b_1101_longitude__invalid(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
@@ -41,10 +41,10 @@ class mv_2027_hp_1a_longitude__invalid(QgsProcessingAlgorithm):
     OUTPUT = "OUTPUT"
 
     def name(self):
-        return "mv_2027_hp_1a_longitude__invalid"
+        return "mv_2027_hp_1b_1101_longitude__invalid"
 
     def displayName(self):
-        return "mv_2027_hp_1a_longitude__invalid"
+        return "mv_2027_hp_1b_1101_longitude__invalid"
 
     def group(self):
         return "2027 CBMS"
@@ -55,7 +55,7 @@ class mv_2027_hp_1a_longitude__invalid(QgsProcessingAlgorithm):
     def shortHelpString(self):
         return (
             "List of datafiles and geotagged points with the same coordinates but different map_uuid\n \n"
-            "Datafiles and geotagged points with the same coordinates should have the same map_uuid\n"
+            "Datafiles and geotagged points with the same coordinates should have the same map_uuid.\n"
         )
 
     def initAlgorithm(self, config=None):
@@ -93,7 +93,7 @@ class mv_2027_hp_1a_longitude__invalid(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_1a_longitude__invalid",
+                "mv_2027_hp_1b_1101_longitude__invalid",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )

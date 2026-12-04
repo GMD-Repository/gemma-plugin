@@ -1,7 +1,7 @@
 import os
 import json
 import processing
-from typing import Any, Optional, Dict, List, Set
+from typing import Any, Optional, Dict, List
 
 from PyQt5.QtCore import QVariant
 from qgis.core import (
@@ -21,26 +21,28 @@ from qgis.core import (
     QgsGeometry,
     QgsWkbTypes,
     QgsCoordinateReferenceSystem,
+    QgsProviderRegistry,
+    QgsDistanceArea,
+    QgsPointXY,
 )
 from PyQt5.QtGui import QIcon
 from .. import gmdhelpers
 
+TARGET_FIELDS = ["sf_longitude", "sf_latitude"]
+SUGGESTED_FIX = ["deduplicate_features"]
 
-TARGET_FIELDS = ["sf_map_uuid", "sf_remarks"]
-SUGGESTED_FIX = ["delete_selected_features"]
-
-class mv_2027_hp_4a_map_uuid__missing(QgsProcessingAlgorithm):
+class mv_2027_hp_4b_1101_longitude__duplicate(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
     BASE_LAYER = "BASE_LAYER"
     OUTPUT = "OUTPUT"
 
-    def name(self):
-        return "mv_2027_hp_4a_map_uuid__missing"
+    def name(self) -> str:
+        return "mv_2027_hp_4b_1101_longitude__duplicate"
 
-    def displayName(self):
-        return "mv_2027_hp_4a_map_uuid__missing"
+    def displayName(self) -> str:
+        return "mv_2027_hp_4b_1101_longitude__duplicate"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -50,11 +52,12 @@ class mv_2027_hp_4a_map_uuid__missing(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of geotagged points without CBMS Form 2 datafile \n \n"
-            "Every geotagged point (except for BSN 00000) should have a counterpart datafile with the same map_uuid\n"
+            "List of geotagged points with duplicate coordinates\n \n"
+            "The coordinates of the geotagged points should be unique.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
+
         self.addParameter(
             QgsProcessingParameterFile(
                 self.INPUT_DATA,
@@ -88,7 +91,7 @@ class mv_2027_hp_4a_map_uuid__missing(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_4a_map_uuid__missing",
+                "mv_2027_hp_4b_1101_longitude__duplicate",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )
@@ -103,18 +106,39 @@ class mv_2027_hp_4a_map_uuid__missing(QgsProcessingAlgorithm):
         geojson_data = gmdhelpers.load_cbms_geojson(self, parameters, self.INPUT_LAYER, context)
         json_data = gmdhelpers.load_cbms_csv(self, parameters, self.INPUT_DATA, context, feedback)
 
-
-        joined_layer = processing.run(
-            "native:joinattributestable",
+        indexed_layer = processing.run(
+            "native:addautoincrementalfield",
             {
                 "INPUT": geojson_data,
-                "FIELD": "sf_map_uuid",
-                "INPUT_2": json_data,
-                "FIELD_2": "df_map_uuid",
-                "FIELDS_TO_COPY": [],
-                "METHOD": 1,                      
-                "DISCARD_NONMATCHING": False,     
-                "PREFIX": "",
+                "FIELD_NAME": "_orig_id",
+                "START": 1,
+                "OUTPUT": "memory:",
+            },
+            context=context,
+            feedback=feedback,
+        )["OUTPUT"]
+
+        reprojected_layer = processing.run(
+            "native:reprojectlayer",
+            {
+                "INPUT": indexed_layer,
+                "TARGET_CRS": QgsCoordinateReferenceSystem("EPSG:3857"),
+                "OUTPUT": "memory:",
+            },
+            context=context,
+            feedback=feedback,
+        )["OUTPUT"]
+
+        joined_layer = processing.run(
+            "native:joinbynearest",
+            {
+                'DISCARD_NONMATCHING' : False, 
+                'FIELDS_TO_COPY' : [],
+                "INPUT": reprojected_layer,
+                "INPUT_2": reprojected_layer,
+                'MAX_DISTANCE' : 1, 
+                'NEIGHBORS' : 10,
+                "PREFIX": "dup_",
                 "OUTPUT": "memory:",
             },
             context=context,
@@ -125,7 +149,18 @@ class mv_2027_hp_4a_map_uuid__missing(QgsProcessingAlgorithm):
             "native:extractbyexpression",
             {
                 "INPUT": joined_layer,
-                "EXPRESSION": '"df_map_uuid" IS NULL',
+                "EXPRESSION": '"distance" < 1 AND "_orig_id" != "dup__orig_id"',
+                "OUTPUT": "memory:",
+            },
+            context=context,
+            feedback=feedback,
+        )["OUTPUT"]
+
+        final_output_reprojected = processing.run(
+            "native:reprojectlayer",
+            {
+                "INPUT": filtered_layer,
+                "TARGET_CRS": geojson_data.sourceCrs(),
                 "OUTPUT": "memory:",
             },
             context=context,
@@ -133,11 +168,12 @@ class mv_2027_hp_4a_map_uuid__missing(QgsProcessingAlgorithm):
         )["OUTPUT"]
 
         final_output = gmdhelpers.select_mv(
-            filtered_layer,
-            ["sf_remarks", "df_map_uuid"],
+            final_output_reprojected,
+            ["dup_sf_map_uuid", "dup_sf_longitude", "dup_sf_latitude", "distance"],
             context=context,
             feedback=feedback,
         )
+
 
         return gmdhelpers.export_features_to_sink(
             self,

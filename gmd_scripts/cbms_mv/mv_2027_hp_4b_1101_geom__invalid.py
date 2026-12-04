@@ -27,11 +27,10 @@ from .. import gmdhelpers
 
 
 
+TARGET_FIELDS = ["sf_longitude", "sf_latitude", "x_geometry", "y_geometry"]
+SUGGESTED_FIX = ["copy_geometry_to_coordinates", "generate_point_geometry"]
 
-TARGET_FIELDS = ["sf_longitude", "sf_latitude"]
-SUGGESTED_FIX = ["generate_point_geometry", "delete_selected_features"]
-
-class mv_2027_hp_4b_geom__missing(QgsProcessingAlgorithm):
+class mv_2027_hp_4b_1101_geom__invalid(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
@@ -39,10 +38,10 @@ class mv_2027_hp_4b_geom__missing(QgsProcessingAlgorithm):
     OUTPUT = "OUTPUT"
 
     def name(self) -> str:
-        return "mv_2027_hp_4b_geom__missing"
+        return "mv_2027_hp_4b_1101_geom__invalid"
 
     def displayName(self) -> str:
-        return "mv_2027_hp_4b_geom__missing"
+        return "mv_2027_hp_4b_1101_geom__invalid"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -52,8 +51,8 @@ class mv_2027_hp_4b_geom__missing(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of geotagged points with empty geometry \n \n"
-            "Every geotagged point should have a geometry\n"
+            "List of geotagged points with mismatched values in the geometry and coordinates.\n \n"
+            "The geometry value of the geotagged points should be identical to the values in the coordinates columns.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
@@ -91,7 +90,7 @@ class mv_2027_hp_4b_geom__missing(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_4b_geom__missing",
+                "mv_2027_hp_4b_1101_geom__invalid",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )
@@ -110,7 +109,54 @@ class mv_2027_hp_4b_geom__missing(QgsProcessingAlgorithm):
             "native:extractbyexpression",
             {
                 "INPUT": geojson_data,
-                "EXPRESSION": 'is_empty_or_null($geometry) = True',
+                "EXPRESSION": (
+                    "is_empty_or_null($geometry) "
+                    "OR geometry_type($geometry) != 'Point' "
+                    'OR try(to_real("sf_longitude")) IS NULL '
+                    'OR try(to_real("sf_latitude")) IS NULL '
+                    'OR round(coalesce($x, x(centroid($geometry))), 7) != round(try(to_real("sf_longitude")), 7) '
+                    'OR round(coalesce($y, y(centroid($geometry))), 7) != round(try(to_real("sf_latitude")), 7)'
+                ),
+                "OUTPUT": "memory:",
+            },
+            context=context,
+            feedback=feedback,
+        )["OUTPUT"]
+
+        layer_with_x = processing.run(
+            "native:fieldcalculator",
+            {
+                "INPUT": filtered_layer,
+                "FIELD_NAME": "x_geometry",
+                "FIELD_TYPE": 2,  # String
+                "FIELD_LENGTH": 50,
+                "FIELD_PRECISION": 0,
+                "FORMULA": (
+                    "CASE "
+                    "WHEN is_empty_or_null($geometry) THEN 'No Geometry' "
+                    "ELSE coalesce(to_string($x), to_string(x(centroid($geometry))), 'No Geometry') "
+                    "END"
+                ),
+                "OUTPUT": "memory:",
+            },
+            context=context,
+            feedback=feedback,
+        )["OUTPUT"]
+
+        layer_with_xy = processing.run(
+            "native:fieldcalculator",
+            {
+                "INPUT": layer_with_x,
+                "FIELD_NAME": "y_geometry",
+                "FIELD_TYPE": 2,  # String
+                "FIELD_LENGTH": 50,
+                "FIELD_PRECISION": 0,
+                "FORMULA": (
+                    "CASE "
+                    "WHEN is_empty_or_null($geometry) THEN 'No Geometry' "
+                    "ELSE coalesce(to_string($y), to_string(y(centroid($geometry))), 'No Geometry') "
+                    "END"
+                ),
                 "OUTPUT": "memory:",
             },
             context=context,
@@ -118,8 +164,8 @@ class mv_2027_hp_4b_geom__missing(QgsProcessingAlgorithm):
         )["OUTPUT"]
 
         final_output = gmdhelpers.select_mv(
-            filtered_layer,
-            [],
+            layer_with_xy,
+            ["sf_longitude", "sf_latitude", "x_geometry", "y_geometry"],
             context=context,
             feedback=feedback,
         )
