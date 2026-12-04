@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from qgis.core import (
     NULL,
+    QgsFeatureRequest,
     QgsField,
     QgsProcessingFeedback,
     QgsVectorLayer,
@@ -123,48 +124,158 @@ def delete_selected_features(
     def _has_valid_id(v: Any) -> bool:
         return v is not None and str(v).strip().lower() not in ("", "null", "none", "nan")
 
-    # Check if any selected GeoJSON points are still linked to Form 2 CSV records (would create mv_2027_hp_1a_map_uuid__missing flags)
-    linked_form2_count = 0
-    try:
-        form2_layer = dialog._find_existing_form2_layer() if hasattr(dialog, "_find_existing_form2_layer") else None
-        if form2_layer is None and hasattr(dialog, "_get_or_load_form2_layer"):
-            form2_layer = dialog._get_or_load_form2_layer()
-        if form2_layer and form2_layer.isValid():
-            f2_flds = {f.name().lower(): f.name() for f in form2_layer.fields()}
-            f2_ucol = f2_flds.get("map_uuid") or f2_flds.get("df_map_uuid") or f2_flds.get("mapid") or f2_flds.get("uuid")
-            if f2_ucol:
-                sel_sf_uuids = set()
-                for r in checked_rows:
-                    it0 = table.item(r, 0)
-                    if not it0:
-                        continue
-                    sf_u_val = it0.data(Qt.UserRole + 7)
-                    if _has_valid_id(sf_u_val):
-                        sel_sf_uuids.add(str(sf_u_val).strip().lower())
-                if sel_sf_uuids:
-                    for f2_feat in form2_layer.getFeatures():
-                        f2_u = f2_feat.attribute(f2_ucol)
-                        if _has_valid_id(f2_u) and str(f2_u).strip().lower() in sel_sf_uuids:
-                            linked_form2_count += 1
-    except Exception:
-        linked_form2_count = 0
+    # Check if deleting the selected GeoJSON points would orphan active (non-deleted) Form 2 CSV records
+    # (accounting for surviving non-deleted GeoJSON points that share the same map_uuid).
+    row_uuid_by_row: Dict[int, str] = {}
+    selected_count_per_uuid: Dict[str, int] = {}
+    for r in checked_rows:
+        it0 = table.item(r, 0)
+        if not it0:
+            continue
+        sf_u_val = it0.data(Qt.UserRole + 7)
+        if not _has_valid_id(sf_u_val):
+            sf_u_val = it0.data(Qt.UserRole + 1)
+        if _has_valid_id(sf_u_val):
+            u_low = str(sf_u_val).strip().lower()
+            row_uuid_by_row[r] = u_low
+            selected_count_per_uuid[u_low] = selected_count_per_uuid.get(u_low, 0) + 1
+
+    active_csv_per_uuid: Dict[str, int] = {}
+    active_geojson_per_uuid: Dict[str, int] = {}
+    if selected_count_per_uuid:
+        # 1. Count active (non-deleted) Form 2 CSV records per selected map_uuid (NoGeometry, minimal attrs)
+        try:
+            form2_layer = dialog._find_existing_form2_layer() if hasattr(dialog, "_find_existing_form2_layer") else None
+            if form2_layer is None and hasattr(dialog, "_get_or_load_form2_layer"):
+                form2_layer = dialog._get_or_load_form2_layer()
+            if form2_layer and form2_layer.isValid():
+                f2_fields = form2_layer.fields()
+                f2_u_idx = -1
+                for cand in ("map_uuid", "df_map_uuid", "mapid", "df_mapid", "uuid"):
+                    idx = f2_fields.lookupField(cand)
+                    if idx != -1:
+                        f2_u_idx = idx
+                        break
+                f2_st_idx = -1
+                for cand in ("status", "df_status"):
+                    idx = f2_fields.lookupField(cand)
+                    if idx != -1:
+                        f2_st_idx = idx
+                        break
+                if f2_u_idx != -1:
+                    req = QgsFeatureRequest()
+                    req.setFlags(QgsFeatureRequest.NoGeometry)
+                    req.setSubsetOfAttributes([i for i in (f2_u_idx, f2_st_idx) if i != -1])
+                    for f2_feat in form2_layer.getFeatures(req):
+                        if f2_st_idx != -1:
+                            st_v = f2_feat.attribute(f2_st_idx)
+                            if st_v is not None and st_v != NULL and str(st_v).strip().lower() == "deleted":
+                                continue
+                        f2_u = f2_feat.attribute(f2_u_idx)
+                        if _has_valid_id(f2_u):
+                            u_low = str(f2_u).strip().lower()
+                            if u_low in selected_count_per_uuid:
+                                active_csv_per_uuid[u_low] = active_csv_per_uuid.get(u_low, 0) + 1
+        except Exception:
+            active_csv_per_uuid = {}
+
+        # 2. Count active (non-is_deleted) GeoJSON points per map_uuid so deleting 1 of 2
+        #    identical-map_uuid duplicates does not trigger a false orphan warning.
+        if active_csv_per_uuid and main_layer and main_layer.isValid():
+            try:
+                m_fields = main_layer.fields()
+                m_u_idx = -1
+                for cand in ("map_uuid", "sf_map_uuid", "mapid", "uuid"):
+                    idx = m_fields.lookupField(cand)
+                    if idx != -1:
+                        m_u_idx = idx
+                        break
+                m_del_idx = -1
+                for cand in ("is_deleted", "sf_is_deleted"):
+                    idx = m_fields.lookupField(cand)
+                    if idx != -1:
+                        m_del_idx = idx
+                        break
+                if m_u_idx != -1:
+                    req = QgsFeatureRequest()
+                    req.setFlags(QgsFeatureRequest.NoGeometry)
+                    req.setSubsetOfAttributes([i for i in (m_u_idx, m_del_idx) if i != -1])
+                    for m_feat in main_layer.getFeatures(req):
+                        if m_del_idx != -1 and _is_deleted_val(m_feat.attribute(m_del_idx)):
+                            continue
+                        m_u = m_feat.attribute(m_u_idx)
+                        if _has_valid_id(m_u):
+                            u_low = str(m_u).strip().lower()
+                            if u_low in active_csv_per_uuid:
+                                active_geojson_per_uuid[u_low] = active_geojson_per_uuid.get(u_low, 0) + 1
+            except Exception:
+                active_geojson_per_uuid = {}
+
+    # Identify rows whose deletion would leave 0 active GeoJSON points for a linked map_uuid
+    orphaning_uuids: Dict[str, int] = {}
+    for u_low, csv_cnt in active_csv_per_uuid.items():
+        if csv_cnt <= 0:
+            continue
+        total_active_pts = active_geojson_per_uuid.get(u_low, selected_count_per_uuid.get(u_low, 1))
+        surviving_pts = total_active_pts - selected_count_per_uuid.get(u_low, 0)
+        if surviving_pts <= 0:
+            orphaning_uuids[u_low] = csv_cnt
+
+    safe_rows = [r for r in checked_rows if row_uuid_by_row.get(r, "") not in orphaning_uuids]
+    orphaning_rows = [r for r in checked_rows if row_uuid_by_row.get(r, "") in orphaning_uuids]
+    total_orphaned_datafiles = sum(orphaning_uuids.values())
 
     if QMessageBox:
-        confirm_msg = f"Mark {len(checked_rows)} selected record(s) as deleted?"
-        if linked_form2_count > 0:
-            confirm_msg += (
-                f"\n\nHeads up: {linked_form2_count} Form 2 record(s) still use the selected point(s).\n"
-                "Deleting these map points will cause those Form 2 records to show up as Missing Map Points after saving."
+        if orphaning_rows:
+            sample_lines = []
+            for u_low, csv_cnt in list(orphaning_uuids.items())[:5]:
+                sample_lines.append(f"  • {u_low} — {csv_cnt} datafile(s)")
+            if len(orphaning_uuids) > 5:
+                sample_lines.append(f"  • ...and {len(orphaning_uuids) - 5} more map_uuid(s)")
+            samples_block = "\n".join(sample_lines)
+
+            warn_msg = (
+                f"Warning: {len(orphaning_rows)} of {len(checked_rows)} selected point(s) are linked to "
+                f"{total_orphaned_datafiles} active Form 2 datafile(s) with no other surviving map point:\n\n"
+                f"{samples_block}\n\n"
+                "Deleting them will trigger 'mv_2027_hp_1a_1101_map_uuid__missing' (Missing Map Points) after saving.\n"
+                "Consider using 'Move Point on Canvas' instead.\n\n"
+                "How would you like to proceed?"
             )
-        reply = QMessageBox.question(
-            dialog,
-            "Delete Selected Records",
-            confirm_msg,
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
-        )
-        if reply != QMessageBox.Yes:
-            return
+            msg_box = QMessageBox(dialog)
+            msg_box.setIcon(QMessageBox.Warning)
+            msg_box.setWindowTitle("Linked Form 2 Datafiles Detected")
+            msg_box.setText(warn_msg)
+
+            btn_cancel = msg_box.addButton("Cancel", QMessageBox.RejectRole)
+            btn_unlinked = None
+            if safe_rows:
+                btn_unlinked = msg_box.addButton(
+                    f"Delete Only Unlinked ({len(safe_rows)})", QMessageBox.ActionRole
+                )
+            btn_delete_all = msg_box.addButton(
+                f"Delete All Selected ({len(checked_rows)})" if safe_rows else "Delete Anyway",
+                QMessageBox.DestructiveRole,
+            )
+            msg_box.setDefaultButton(btn_cancel)
+            msg_box.exec_()
+
+            clicked = msg_box.clickedButton()
+            if clicked == btn_cancel or clicked is None:
+                return
+            if btn_unlinked is not None and clicked == btn_unlinked:
+                checked_rows = safe_rows
+        else:
+            confirm_msg = f"Mark {len(checked_rows)} selected record(s) as deleted?"
+            reply = QMessageBox.question(
+                dialog,
+                "Delete Selected Records",
+                confirm_msg,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if reply != QMessageBox.Yes:
+                return
 
     if main_layer and main_layer.isValid() and not main_layer.isEditable():
         try:

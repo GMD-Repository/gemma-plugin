@@ -913,3 +913,75 @@ def exclude_justified(layer, rule_id: str, context=None, feedback=None):
     )["OUTPUT"]
 
 
+def attach_datafile_count(
+    layer,
+    csv_layer,
+    uuid_field: str = "sf_map_uuid",
+    csv_uuid_field: str = "df_map_uuid",
+    out_field: str = "datafile_count",
+):
+    """
+    Attach an integer `datafile_count` column to `layer` indicating how many active
+    records in `csv_layer` share the same map_uuid.
+    """
+    if layer is None or not hasattr(layer, "fields"):
+        return layer
+
+    csv_counts: Dict[str, int] = {}
+    if csv_layer is not None and hasattr(csv_layer, "fields"):
+        c_fields = csv_layer.fields()
+        c_idx = c_fields.lookupField(csv_uuid_field)
+        if c_idx == -1:
+            for cand in ("df_map_uuid", "map_uuid", "df_mapid", "mapid", "uuid"):
+                c_idx = c_fields.lookupField(cand)
+                if c_idx != -1:
+                    break
+        if c_idx != -1:
+            for feat in csv_layer.getFeatures():
+                val = feat.attribute(c_idx)
+                if val is not None and val != NULL:
+                    key = str(val).strip().lower()
+                    if key and key not in ("null", "none", "nan"):
+                        csv_counts[key] = csv_counts.get(key, 0) + 1
+
+    fields = QgsFields(layer.fields())
+    out_idx = fields.indexOf(out_field)
+    if out_idx == -1:
+        fields.append(QgsField(out_field, QVariant.Int))
+        out_idx = fields.count() - 1
+
+    u_idx = fields.lookupField(uuid_field)
+    if u_idx == -1:
+        for cand in ("sf_map_uuid", "map_uuid", "uuid"):
+            u_idx = fields.lookupField(cand)
+            if u_idx != -1:
+                break
+
+    new_features = []
+    for feat in layer.getFeatures():
+        cnt = 0
+        if u_idx != -1:
+            u_val = feat.attribute(u_idx)
+            if u_val is not None and u_val != NULL:
+                u_key = str(u_val).strip().lower()
+                if u_key:
+                    cnt = csv_counts.get(u_key, 0)
+        nf = QgsFeature(fields)
+        if feat.hasGeometry():
+            nf.setGeometry(feat.geometry())
+        attrs = list(feat.attributes())
+        if len(attrs) < fields.count():
+            attrs.append(cnt)
+        else:
+            attrs[out_idx] = cnt
+        nf.setAttributes(attrs)
+        new_features.append(nf)
+
+    return create_temporary_layer(
+        new_features,
+        fields=fields,
+        source_layer=layer,
+        layer_name=f"{layer.name()}_dfcount",
+    )
+
+

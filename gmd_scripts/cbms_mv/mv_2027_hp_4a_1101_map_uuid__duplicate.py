@@ -36,7 +36,7 @@ from .. import gmdhelpers
 
 
 
-TARGET_FIELDS = ["sf_map_uuid"]
+TARGET_FIELDS = ["sf_map_uuid", "datafile_count"]
 SUGGESTED_FIX = ["deduplicate_features", "delete_selected_features"]
 
 class mv_2027_hp_4a_1101_map_uuid__duplicate(QgsProcessingAlgorithm):
@@ -171,9 +171,14 @@ class mv_2027_hp_4a_1101_map_uuid__duplicate(QgsProcessingAlgorithm):
             feedback=feedback,
         )["OUTPUT"]
 
-        final_output = gmdhelpers.select_mv(
+        ordered_with_counts = gmdhelpers.attach_datafile_count(
             ordered_layer,
-            ["n", "sf_longitude", "sf_latitude"],
+            json_data,
+        )
+
+        final_output = gmdhelpers.select_mv(
+            ordered_with_counts,
+            ["n", "datafile_count", "sf_longitude", "sf_latitude"],
             context=context,
             feedback=feedback,
         )

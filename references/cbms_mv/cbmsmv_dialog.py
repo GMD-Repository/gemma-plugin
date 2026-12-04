@@ -38,6 +38,7 @@ from qgis.core import (
     QgsFeatureRequest,
     QgsField,
     QgsGeometry,
+    QgsPointXY,
     QgsRectangle,
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
@@ -49,11 +50,12 @@ from qgis.core import (
 )
 from qgis.gui import QgsFileWidget
 try:
-    from qgis.gui import QgsMapCanvas, QgsRubberBand, QgsMapToolPan
+    from qgis.gui import QgsMapCanvas, QgsRubberBand, QgsMapToolPan, QgsMapToolEmitPoint
 except ImportError:
     QgsMapCanvas = None
     QgsRubberBand = None
     QgsMapToolPan = None
+    QgsMapToolEmitPoint = None
 from qgis.PyQt.QtCore import Qt, QTimer, pyqtSignal, QSize, QEvent, QObject, QVariant, QPoint
 from qgis.PyQt.QtGui import QIcon, QColor, QBrush, QFont, QTextCursor, QKeySequence, QPalette, QCursor
 from qgis.PyQt.QtWidgets import (
@@ -1677,16 +1679,18 @@ class CbmsmvDialog(QDialog):
             try:
                 fid_int = int(fid_val)
                 feat_obj = ml.getFeature(fid_int)
-                if feat_obj and feat_obj.isValid():
-                    self._schedule_feature_preview(ml, feat_obj)
-                if self.iface:
+                if self._is_builtin_map_view_visible():
+                    if feat_obj and feat_obj.isValid():
+                        self._schedule_feature_preview(ml, feat_obj)
+                    self.lbl_footer_status.setText(f"Focused deleted feature FID #{fid_int} in Map View")
+                elif self.iface:
                     canvas = self.iface.mapCanvas()
                     self.iface.setActiveLayer(ml)
                     ml.selectByIds([fid_int])
                     if ml.isSpatial() and feat_obj and feat_obj.isValid():
                         self._zoom_main_canvas_to_feature(ml, feat_obj)
                         canvas.flashFeatureIds(ml, [fid_int])
-                self.lbl_footer_status.setText(f"Zoomed to deleted feature FID #{fid_int} in '{ml.name()}'")
+                    self.lbl_footer_status.setText(f"Zoomed to deleted feature FID #{fid_int} in '{ml.name()}'")
             except Exception:
                 pass
 
@@ -1925,13 +1929,50 @@ class CbmsmvDialog(QDialog):
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
-        # Header Row: Title + Close button
+        # Header Row: Title + Move Point toggle + Close button
         hdr_row = QHBoxLayout()
         hdr_row.setSpacing(6)
         lbl_hdr = QLabel("Map View")
         lbl_hdr.setStyleSheet(f"font-weight: bold; font-size: 12px; color: {colors['title']}; border: none;")
         hdr_row.addWidget(lbl_hdr)
         hdr_row.addStretch(1)
+
+        self._btn_preview_move_point = QPushButton("Move Point")
+        self._btn_preview_move_point.setCheckable(True)
+        self._btn_preview_move_point.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_move_point.setFixedHeight(24)
+        move_ic = QgsApplication.getThemeIcon("mActionMoveVertex.svg")
+        if move_ic.isNull():
+            move_ic = QgsApplication.getThemeIcon("mActionCapturePoint.svg")
+        if not move_ic.isNull():
+            self._btn_preview_move_point.setIcon(move_ic)
+            self._btn_preview_move_point.setIconSize(QSize(14, 14))
+        self._btn_preview_move_point.setToolTip(
+            "Toggle Move Point mode: click anywhere on the Map View to move the currently selected point "
+            "and automatically update its longitude and latitude columns."
+        )
+        self._btn_preview_move_point.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+            QPushButton:checked {{
+                background-color: {colors['accent']};
+                color: #FFFFFF;
+                border-color: {colors['accent']};
+            }}
+        """)
+        self._btn_preview_move_point.toggled.connect(self._on_preview_move_point_toggled)
+        hdr_row.addWidget(self._btn_preview_move_point)
 
         btn_close = QPushButton("Close")
         btn_close.setCursor(Qt.PointingHandCursor)
@@ -1972,6 +2013,7 @@ class CbmsmvDialog(QDialog):
         # Embedded Native QgsMapCanvas
         self._preview_canvas = None
         self._preview_pan_tool = None
+        self._preview_move_tool = None
         self._preview_rb_selected = None
         self._preview_rb_ring = None
         self._preview_rb_nearby = None
@@ -1981,6 +2023,7 @@ class CbmsmvDialog(QDialog):
         self._preview_last_snap_key = None
         self._preview_hover_pt = None
         self._preview_last_target = None  # Tuple (source_layer, QgsFeature)
+        self._preview_last_row_ctx = None  # Tuple (error_layer, table, row)
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(60)
@@ -2001,25 +2044,10 @@ class CbmsmvDialog(QDialog):
             if QgsMapToolPan is not None:
                 self._preview_pan_tool = QgsMapToolPan(canvas)
                 canvas.setMapTool(self._preview_pan_tool)
+            if QgsMapToolEmitPoint is not None:
+                self._preview_move_tool = QgsMapToolEmitPoint(canvas)
+                self._preview_move_tool.canvasClicked.connect(self._on_preview_move_point_clicked)
             self._syncing_preview_extent = False
-
-            def _on_preview_extent_changed():
-                if self._syncing_preview_extent or not self._preview_panel.isVisible():
-                    return
-                if self.iface and self.iface.mapCanvas():
-                    try:
-                        self._syncing_preview_extent = True
-                        main_c = self.iface.mapCanvas()
-                        ext = canvas.extent()
-                        if ext and not ext.isEmpty():
-                            main_c.setExtent(ext)
-                            main_c.refresh()
-                    except Exception:
-                        pass
-                    finally:
-                        self._syncing_preview_extent = False
-
-            canvas.extentsChanged.connect(_on_preview_extent_changed)
 
             def _on_preview_xy_moved(map_pt):
                 if not self._preview_panel.isVisible():
@@ -2113,6 +2141,9 @@ class CbmsmvDialog(QDialog):
             self.btn_feature_preview.setChecked(new_vis)
         if self._preview_canvas is not None and is_valid_qobject(self._preview_canvas):
             self._preview_canvas.setRenderFlag(new_vis)
+            if not new_vis and getattr(self, "_btn_preview_move_point", None) is not None and is_valid_qobject(self._btn_preview_move_point):
+                if self._btn_preview_move_point.isChecked():
+                    self._btn_preview_move_point.setChecked(False)
         if not new_vis:
             self._hide_preview_snap_bubble()
         if new_vis:
@@ -2293,12 +2324,6 @@ class CbmsmvDialog(QDialog):
             self._preview_canvas.setExtent(zoom_rect)
             self._preview_canvas.setRenderFlag(True)
             self._preview_canvas.refresh()
-
-            # Keep the main QGIS map canvas at the exact same extent as Map View
-            if self.iface and self.iface.mapCanvas():
-                main_c = self.iface.mapCanvas()
-                main_c.setExtent(zoom_rect)
-                main_c.refresh()
         finally:
             self._syncing_preview_extent = False
 
@@ -2317,6 +2342,183 @@ class CbmsmvDialog(QDialog):
         self._lbl_preview_footer.setText(
             f"FID #{feat.id()}{coord_txt} • {nearby_count} nearby feature(s) within 50m."
         )
+
+    def _is_builtin_map_view_visible(self) -> bool:
+        """Return True when the embedded Map View panel and its QgsMapCanvas are active and visible."""
+        panel = getattr(self, "_preview_panel", None)
+        canvas = getattr(self, "_preview_canvas", None)
+        return bool(
+            panel is not None
+            and canvas is not None
+            and is_valid_qobject(panel)
+            and is_valid_qobject(canvas)
+            and panel.isVisible()
+        )
+
+    def _on_preview_move_point_toggled(self, checked: bool) -> None:
+        """Switch the built-in Map View between Move Point click tool and Pan tool."""
+        canvas = getattr(self, "_preview_canvas", None)
+        if canvas is None or not is_valid_qobject(canvas):
+            return
+        if checked:
+            if self._preview_move_tool is not None:
+                self._hide_preview_snap_bubble()
+                canvas.setMapTool(self._preview_move_tool)
+                canvas.setCursor(Qt.CrossCursor)
+                if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                    self.lbl_footer_status.setText(
+                        "Move Point active — click on the Map View to relocate the selected point and update lon/lat."
+                    )
+        else:
+            if self._preview_pan_tool is not None:
+                canvas.setMapTool(self._preview_pan_tool)
+            canvas.unsetCursor()
+            if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                self.lbl_footer_status.setText("Move Point deactivated — returned to Pan mode.")
+
+    def _on_preview_move_point_clicked(self, map_pt: Any, button: Any) -> None:
+        """Move the currently focused feature to the clicked point in Map View and sync lon/lat columns."""
+        if not is_valid_qobject(self):
+            return
+        if button != Qt.LeftButton:
+            return
+        btn_move = getattr(self, "_btn_preview_move_point", None)
+        if btn_move is None or not is_valid_qobject(btn_move) or not btn_move.isChecked():
+            return
+        if not self._preview_last_target:
+            if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                self.lbl_footer_status.setText("Select a single row in the table first, then click on the Map View.")
+            return
+
+        source_layer, feat = self._preview_last_target
+        if not source_layer or not source_layer.isValid() or not feat or not feat.isValid():
+            return
+
+        canvas = getattr(self, "_preview_canvas", None)
+        if canvas is None or not is_valid_qobject(canvas):
+            return
+
+        proj = self.project if self.project else QgsProject.instance()
+        xform_ctx = proj.transformContext() if proj else QgsProject.instance().transformContext()
+        dest_crs = canvas.mapSettings().destinationCrs()
+        src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+        wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+
+        # Transform clicked point to source_layer CRS (for geometry) and WGS84 (for lon/lat attributes)
+        pt_layer = QgsPointXY(map_pt.x(), map_pt.y())
+        if dest_crs and dest_crs.isValid() and dest_crs != src_crs:
+            try:
+                pt_layer = QgsCoordinateTransform(dest_crs, src_crs, xform_ctx).transform(pt_layer)
+            except Exception:
+                return
+
+        pt_wgs = QgsPointXY(pt_layer.x(), pt_layer.y())
+        if src_crs != wgs84:
+            try:
+                pt_wgs = QgsCoordinateTransform(src_crs, wgs84, xform_ctx).transform(pt_wgs)
+            except Exception:
+                pass
+
+        new_lon = round(float(pt_wgs.x()), 7)
+        new_lat = round(float(pt_wgs.y()), 7)
+        new_lon_str = f"{new_lon:.7f}"
+        new_lat_str = f"{new_lat:.7f}"
+        new_geom = QgsGeometry.fromPointXY(pt_layer)
+
+        def _set_coord_attrs(lyr: QgsVectorLayer, fid_int: int) -> None:
+            flds = lyr.fields()
+            for col_name, num_val, str_val in (
+                ("longitude", new_lon, new_lon_str),
+                ("sf_longitude", new_lon, new_lon_str),
+                ("longitud", new_lon, new_lon_str),
+                ("x_geometry", new_lon, new_lon_str),
+                ("latitude", new_lat, new_lat_str),
+                ("sf_latitude", new_lat, new_lat_str),
+                ("latitud", new_lat, new_lat_str),
+                ("y_geometry", new_lat, new_lat_str),
+            ):
+                idx = flds.lookupField(col_name)
+                if idx != -1:
+                    ftype = flds.at(idx).type()
+                    val_to_set = num_val if ftype == QVariant.Double else str_val
+                    lyr.changeAttributeValue(fid_int, idx, val_to_set)
+
+        prev_suppress = getattr(self, "_suppress_dirty_ui_refresh", False)
+        self._suppress_dirty_ui_refresh = True
+        try:
+            # 1. Update primary source_layer (Building Points GeoJSON)
+            if not source_layer.isEditable():
+                source_layer.startEditing()
+            source_layer.beginEditCommand("Move Point")
+            try:
+                source_layer.changeGeometry(feat.id(), new_geom)
+                _set_coord_attrs(source_layer, feat.id())
+            finally:
+                source_layer.endEditCommand()
+
+            # 2. Update active results error_layer & table row cells if available
+            row_ctx = getattr(self, "_preview_last_row_ctx", None)
+            if row_ctx and len(row_ctx) == 3:
+                err_layer, tbl, row_i = row_ctx
+                if err_layer and err_layer.isValid() and is_valid_qobject(tbl) and 0 <= row_i < tbl.rowCount():
+                    chk_it = tbl.item(row_i, 0)
+                    err_fid = chk_it.data(Qt.UserRole + 3) if chk_it is not None else None
+                    if err_fid is not None:
+                        try:
+                            err_fid_int = int(err_fid)
+                            if not err_layer.isEditable():
+                                err_layer.startEditing()
+                            err_layer.beginEditCommand("Move Point")
+                            try:
+                                if err_layer.isSpatial():
+                                    err_layer.changeGeometry(err_fid_int, new_geom)
+                                _set_coord_attrs(err_layer, err_fid_int)
+                            finally:
+                                err_layer.endEditCommand()
+                        except Exception:
+                            pass
+
+                    prev_pop = bool(tbl.property("is_populating"))
+                    tbl.setProperty("is_populating", True)
+                    try:
+                        for c_idx in range(1, max(1, tbl.columnCount() - 1)):
+                            h_it = tbl.horizontalHeaderItem(c_idx)
+                            c_low = h_it.text().strip().lower() if h_it else ""
+                            cell = tbl.item(row_i, c_idx)
+                            if cell is None:
+                                continue
+                            if c_low in ("sf_longitude", "longitude", "longitud", "x_geometry"):
+                                cell.setText(new_lon_str)
+                                self._style_table_cell(cell, "modified")
+                            elif c_low in ("sf_latitude", "latitude", "latitud", "y_geometry"):
+                                cell.setText(new_lat_str)
+                                self._style_table_cell(cell, "modified")
+                    finally:
+                        tbl.setProperty("is_populating", prev_pop)
+        finally:
+            self._suppress_dirty_ui_refresh = prev_suppress
+
+        # 3. Refresh ONLY the embedded Map View (preserving current extent so view doesn't jump)
+        updated_feat = source_layer.getFeature(feat.id())
+        if updated_feat and updated_feat.isValid():
+            self._preview_last_target = (source_layer, updated_feat)
+            if self._preview_rb_selected is not None:
+                self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
+                self._preview_rb_selected.addPoint(QgsPointXY(map_pt.x(), map_pt.y()))
+            if self._preview_rb_ring is not None:
+                self._preview_rb_ring.reset(QgsWkbTypes.PointGeometry)
+                self._preview_rb_ring.addPoint(QgsPointXY(map_pt.x(), map_pt.y()))
+        canvas.refresh()
+
+        if hasattr(self, "_lbl_preview_footer") and is_valid_qobject(self._lbl_preview_footer):
+            self._lbl_preview_footer.setText(
+                f"FID #{feat.id()} • ({new_lon_str}, {new_lat_str}) • Moved (Press Ctrl+S to save)"
+            )
+        if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+            self.lbl_footer_status.setText(
+                f"Moved FID #{feat.id()} to ({new_lon_str}, {new_lat_str}) and updated lon/lat (Press Ctrl+S to save)"
+            )
+        self._mark_unsaved_table_edit()
 
     def _zoom_main_canvas_to_feature(self, source_layer: QgsVectorLayer, feat: QgsFeature) -> None:
         """Zoom the main QGIS map canvas to the exact same ~45m buffered extent used by Map View."""
@@ -3182,7 +3384,6 @@ class CbmsmvDialog(QDialog):
             ("update_datafiles_coordinates", "Update Datafile's Coordinates", update_coord_ic),
             ("update_point_geometry", "Update point geometry using sf_longitude and sf_latitude", update_geom_ic),
             ("update_values_by_expression", "Update Values by Expression", update_coord_ic),
-            ("move_point_on_canvas", "Move Point on Canvas", update_geom_ic),
             ("add_justification", "Add Justification", copy_geom_ic),
         ]
 
@@ -3399,10 +3600,6 @@ class CbmsmvDialog(QDialog):
                 )
             elif act_id == "update_values_by_expression" or ("expression" in act_text):
                 self._on_update_values_by_expression(
-                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
-                )
-            elif act_id == "move_point_on_canvas" or ("move point" in act_text):
-                self._on_move_point_on_canvas(
                     layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
                 )
             elif act_id == "add_justification" or ("justification" in act_text):
@@ -4526,31 +4723,6 @@ class CbmsmvDialog(QDialog):
             btn_update_selected.setText("Apply Fix Action")
             btn_update_selected.setEnabled(False)
         getattr(self, "_update_save_discard_ui_state", lambda: None)()
-
-    def _on_move_point_on_canvas(
-        self,
-        *args,
-        combo_actions: Optional[QComboBox] = None,
-        btn_actions: Optional[Any] = None,
-        btn_update_selected: Optional[QPushButton] = None,
-        **kwargs,
-    ):
-        """Select checked point(s) on Building Points layer, zoom to them, and activate Vertex Tool."""
-        if not is_valid_qobject(self):
-            return
-        if len(args) >= 2 and hasattr(args[1], "rowCount"):
-            layer, table = args[0], args[1]
-        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
-            layer, table = args[1], args[2]
-        else:
-            layer = kwargs.get("layer")
-            table = kwargs.get("table")
-
-        if not is_valid_qobject(table):
-            return
-
-        from .cbms_mv_fix.move_point_on_canvas_fix import move_point_on_canvas
-        move_point_on_canvas(self, layer, table)
 
     def _on_add_justification(
         self,
@@ -6471,7 +6643,12 @@ class CbmsmvDialog(QDialog):
             feat = layer.getFeature(int(err_fid))
 
         if feat and feat.isValid():
-            self._schedule_feature_preview(target_layer, feat)
+            self._preview_last_row_ctx = (layer, table, row)
+            if self._is_builtin_map_view_visible():
+                self._schedule_feature_preview(target_layer, feat)
+                self.lbl_footer_status.setText(f"Focused feature FID #{target_fid} in Map View")
+                return
+
             if not self.iface:
                 return
             try:
