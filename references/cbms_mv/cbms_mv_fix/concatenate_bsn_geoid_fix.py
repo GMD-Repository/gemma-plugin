@@ -2,7 +2,7 @@
 """
 CBMS Map Validation - Concatenate BSN GEOID Process
 Action: "Concatenate the bsn_geoid"
-Validation IDs: mv_2027_hp_4b_bsn_geoid__invalid, mv_2027_hp_4b_bsn_geoid__missing
+Validation IDs: mv_2027_hp_4b_1101_bsn_geoid__invalid, mv_2027_hp_4b_bsn_geoid__missing
 
 Computes missing or invalid BSN GEOID following a 2-scenario fallback cascade:
   1st Scenario:
@@ -45,7 +45,7 @@ except ImportError:
     from common import _flatten_ids, _get_val, is_valid_qobject, make_unique_feature_key
     from concatenate_ea_geocode_fix import compute_ea_geocode_field_calculator
 
-FIX_ID = "mv_2027_hp_4b_bsn_geoid__invalid"
+FIX_ID = "mv_2027_hp_4b_1101_bsn_geoid__invalid"
 FIX_NAME = "Concatenate and paste BSN GEOID"
 FIX_DESCRIPTION = (
     "Calculates and assigns 'sf_bsn_geoid' using a 2-scenario fallback cascade: "

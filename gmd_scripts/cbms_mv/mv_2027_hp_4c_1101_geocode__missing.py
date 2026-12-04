@@ -26,11 +26,10 @@ from PyQt5.QtGui import QIcon
 from .. import gmdhelpers
 
 
+TARGET_FIELDS = ["sf_ea_geocode"]
+SUGGESTED_FIX = ["concatenate_ea_geocode"]
 
-TARGET_FIELDS = ["df_map_uuid", "sf_map_uuid"]
-SUGGESTED_FIX = ["generate_point_geometry"]
-
-class mv_2027_hp_1a_map_uuid__missing(QgsProcessingAlgorithm):
+class mv_2027_hp_4c_1101_geocode__missing(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
@@ -38,10 +37,10 @@ class mv_2027_hp_1a_map_uuid__missing(QgsProcessingAlgorithm):
     OUTPUT = "OUTPUT"
 
     def name(self) -> str:
-        return "mv_2027_hp_1a_map_uuid__missing"
+        return "mv_2027_hp_4c_1101_geocode__missing"
 
     def displayName(self) -> str:
-        return "mv_2027_hp_1a_map_uuid__missing"
+        return "mv_2027_hp_4c_1101_geocode__missing"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -51,12 +50,12 @@ class mv_2027_hp_1a_map_uuid__missing(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of CBMS Form 2 datafile without geotagged points \n \n"
-            "Every datafile should have a counterpart geotagged point with the same GeoID\n"
+            "List of geotagged points with NULL EA Geocodes\n \n"
+            "Every geotagged point should not have NULL values in the Geocode column.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
-        
+
         self.addParameter(
             QgsProcessingParameterFile(
                 self.INPUT_DATA,
@@ -90,7 +89,7 @@ class mv_2027_hp_1a_map_uuid__missing(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_1a_map_uuid__missing",
+                "mv_2027_hp_4c_1101_geocode__missing",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )
@@ -105,28 +104,11 @@ class mv_2027_hp_1a_map_uuid__missing(QgsProcessingAlgorithm):
         geojson_data = gmdhelpers.load_cbms_geojson(self, parameters, self.INPUT_LAYER, context)
         json_data = gmdhelpers.load_cbms_csv(self, parameters, self.INPUT_DATA, context, feedback)
 
-        joined_layer = processing.run(
-            "native:joinattributestable",
-            {
-                "INPUT": json_data,
-                "FIELD": "df_map_uuid",
-                "INPUT_2": geojson_data,
-                "FIELD_2": "sf_map_uuid",
-                "FIELDS_TO_COPY": [],
-                "METHOD": 1,                      # multiple = "first"
-                "DISCARD_NONMATCHING": False,      # LEFT JOIN (keep non-matching json records so sf_map_uuid is NULL)
-                "PREFIX": "",
-                "OUTPUT": "memory:",
-            },
-            context=context,
-            feedback=feedback,
-        )["OUTPUT"]
-
         filtered_layer = processing.run(
             "native:extractbyexpression",
             {
-                "INPUT": joined_layer,
-                "EXPRESSION": '"sf_map_uuid" IS NULL',
+                "INPUT": geojson_data,
+                "EXPRESSION": '"sf_ea_geocode" IS NULL OR length("sf_ea_geocode") != 14',
                 "OUTPUT": "memory:",
             },
             context=context,
@@ -135,7 +117,7 @@ class mv_2027_hp_1a_map_uuid__missing(QgsProcessingAlgorithm):
 
         final_output = gmdhelpers.select_mv(
             filtered_layer,
-            ["df_fid", "df_map_uuid", "sf_map_uuid", "sf_longitude", "sf_latitude", "df_x_current", "df_y_current"],
+            [],
             context=context,
             feedback=feedback,
         )
@@ -151,7 +133,6 @@ class mv_2027_hp_1a_map_uuid__missing(QgsProcessingAlgorithm):
             final_output.getFeatures(),
             feedback,
         )
-
 
     def createInstance(self):
         return self.__class__()

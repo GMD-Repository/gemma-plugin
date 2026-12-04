@@ -556,7 +556,7 @@ class CbmsmvDialog(QDialog):
     def _count_layer_flagged_features(self, val_id: str, layer: Optional[QgsVectorLayer]) -> int:
         """
         Count distinct flagged issues for a validation rule's output layer.
-        For mv_2027_hp_4a_longitude__duplicate, counts unique Building Point features (by sf_fid or map_uuid)
+        For mv_2027_hp_4b_1101_longitude__duplicate, counts unique Building Point features (by sf_fid or map_uuid)
         because joinbynearest emits multiple duplicate rows per nearby neighbor.
         """
         if not layer or not layer.isValid():
@@ -566,7 +566,7 @@ class CbmsmvDialog(QDialog):
         if raw_count <= 0:
             return 0
 
-        if str(val_id).strip().lower() == "mv_2027_hp_4a_longitude__duplicate":
+        if str(val_id).strip().lower() in ("mv_2027_hp_4b_1101_longitude__duplicate", "mv_2027_hp_4a_longitude__duplicate"):
             field_map = {f.name().lower(): f.name() for f in layer.fields()}
             fid_col = field_map.get("sf_fid") or field_map.get("fid")
             uuid_col = field_map.get("sf_map_uuid") or field_map.get("map_uuid")
@@ -1508,9 +1508,9 @@ class CbmsmvDialog(QDialog):
 
         # 4. Quick Sort Helper Combo
         combo_sort = QComboBox()
-        combo_sort.addItem("Sort: Default", (6, Qt.AscendingOrder))
-        combo_sort.addItem("Sort: Remaining Flags (High → Low)", (4, Qt.DescendingOrder))
-        combo_sort.addItem("Sort: Remaining Flags (Low → High)", (4, Qt.AscendingOrder))
+        combo_sort.addItem("Sort: Default", (7, Qt.AscendingOrder))
+        combo_sort.addItem("Sort: Remaining Flags (High → Low)", (5, Qt.DescendingOrder))
+        combo_sort.addItem("Sort: Remaining Flags (Low → High)", (5, Qt.AscendingOrder))
         combo_sort.addItem("Sort: Status (Flagged First)", (0, Qt.AscendingOrder))
         combo_sort.addItem("Sort: Category (A → Z)", (1, Qt.AscendingOrder))
         combo_sort.addItem("Sort: Validation ID (A → Z)", (2, Qt.AscendingOrder))
@@ -1548,28 +1548,37 @@ class CbmsmvDialog(QDialog):
         tab.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         table = QTableWidget()
         table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        table.setColumnCount(7)
+        table.setColumnCount(8)
         table.setHorizontalHeaderLabels([
             "Status",
             "Category",
             "Validation ID",
             "Validation Check Name",
+            "Description",
             "Issues Flagged",
             "Action",
             "Workflow Rank",
         ])
-        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        table.setColumnHidden(6, True)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        table.horizontalHeader().setStretchLastSection(False)
+        table.setColumnHidden(7, True)
+        table.setWordWrap(True)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setAlternatingRowColors(True)
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setRowCount(len(execution_summary))
+
+        rule_desc_map = {
+            r.get("id", ""): r.get("desc", "")
+            for r in getattr(self, "_rules", [])
+            if isinstance(r, dict)
+        }
+        for r_vid, r_item in result_layers.items():
+            if r_vid not in rule_desc_map and isinstance(r_item, dict):
+                r_obj = r_item.get("rule")
+                if isinstance(r_obj, dict) and r_obj.get("desc"):
+                    rule_desc_map[r_vid] = r_obj.get("desc", "")
 
         ordered_summary = sorted(
             execution_summary,
@@ -1583,6 +1592,7 @@ class CbmsmvDialog(QDialog):
         for row, s in enumerate(ordered_summary):
             val_id = s.get("id", "")
             name = s.get("name", "")
+            desc = (s.get("desc") or rule_desc_map.get(val_id, "") or "").strip()
             status = s.get("status", "")
             flags = s.get("features_flagged", 0)
             has_layer = val_id in result_layers
@@ -1639,10 +1649,18 @@ class CbmsmvDialog(QDialog):
             # 3. Check Name
             name_item = SortableTableWidgetItem(name)
             name_item.setData(Qt.UserRole, name.lower())
-            name_item.setToolTip(f"{name}\n\nRecommended Order: {wf_phase}")
+            name_tooltip = f"{name}\n\n{desc}\n\nRecommended Order: {wf_phase}" if desc else f"{name}\n\nRecommended Order: {wf_phase}"
+            name_item.setToolTip(name_tooltip)
             table.setItem(row, 3, name_item)
 
-            # 4. Issues Flagged (numeric comparison)
+            # 4. Description
+            desc_item = SortableTableWidgetItem(desc)
+            desc_item.setData(Qt.UserRole, desc.lower())
+            desc_item.setForeground(QColor(colors["text_secondary"]))
+            desc_item.setToolTip(desc if desc else name)
+            table.setItem(row, 4, desc_item)
+
+            # 5. Issues Flagged (numeric comparison)
             flags_item = SortableTableWidgetItem(f"{flags:,}")
             flags_item.setTextAlignment(Qt.AlignCenter)
             flags_item.setData(Qt.UserRole, int(flags))
@@ -1651,9 +1669,9 @@ class CbmsmvDialog(QDialog):
                 flags_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
             else:
                 flags_item.setForeground(QColor("#48BB78" if self.is_dark else "#27AE60"))
-            table.setItem(row, 4, flags_item)
+            table.setItem(row, 5, flags_item)
 
-            # 5. Action Item (clickable item avoids setCellWidget detachment bug during sorting)
+            # 6. Action Item (clickable item avoids setCellWidget detachment bug during sorting)
             if flags > 0 and has_layer:
                 act_item = SortableTableWidgetItem("View Tab")
                 fwd_icon = QgsApplication.getThemeIcon("mActionForward.svg")
@@ -1665,21 +1683,21 @@ class CbmsmvDialog(QDialog):
                 act_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
                 act_item.setData(Qt.UserRole, 0)
                 act_item.setToolTip(f"Click or double-click to switch to '{val_id}' results tab")
-                table.setItem(row, 5, act_item)
+                table.setItem(row, 6, act_item)
             else:
                 empty_act = SortableTableWidgetItem("—")
                 empty_act.setTextAlignment(Qt.AlignCenter)
                 empty_act.setForeground(QColor(colors["text_muted"]))
                 empty_act.setData(Qt.UserRole, 1)
-                table.setItem(row, 5, empty_act)
+                table.setItem(row, 6, empty_act)
 
-            # 6. Workflow Rank (Hidden column for native Qt item sorting)
+            # 7. Workflow Rank (Hidden column for native Qt item sorting)
             rank_item = SortableTableWidgetItem(str(wf_rank))
             rank_item.setData(Qt.UserRole, int(wf_rank))
-            table.setItem(row, 6, rank_item)
+            table.setItem(row, 7, rank_item)
 
             # Ensure all summary scorecard items are strictly read-only
-            for col_i in range(7):
+            for col_i in range(8):
                 it = table.item(row, col_i)
                 if it:
                     it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
@@ -1695,8 +1713,9 @@ class CbmsmvDialog(QDialog):
                 cat_item = table.item(r, 1)
                 id_item = table.item(r, 2)
                 name_item = table.item(r, 3)
-                flag_item = table.item(r, 4)
-                if not (st_item and cat_item and id_item and name_item and flag_item):
+                desc_item = table.item(r, 4)
+                flag_item = table.item(r, 5)
+                if not (st_item and cat_item and id_item and name_item and desc_item and flag_item):
                     continue
                 flags_val = flag_item.data(Qt.UserRole) or 0
                 st_rank = st_item.data(Qt.UserRole)
@@ -1719,6 +1738,7 @@ class CbmsmvDialog(QDialog):
                     match_search = (
                         search_txt in id_item.text().lower()
                         or search_txt in name_item.text().lower()
+                        or search_txt in desc_item.text().lower()
                         or search_txt in cat_item.text().lower()
                     )
 
@@ -1745,7 +1765,7 @@ class CbmsmvDialog(QDialog):
 
         # Connect cell click and double-click to jump to tab
         def _on_summary_cell_clicked(row, col):
-            if col == 5:
+            if col == 6:
                 id_it = table.item(row, 2)
                 if id_it:
                     self._jump_to_result_tab(id_it.text())
@@ -1763,7 +1783,17 @@ class CbmsmvDialog(QDialog):
         enable_shift_scroll(table)
 
         # Default sort: Recommended Workflow (Phase 1 → 4) so operators follow the logical fix pipeline
-        table.sortItems(6, Qt.AscendingOrder)
+        table.sortItems(7, Qt.AscendingOrder)
+
+        # Size compact columns to contents and give Name/Description generous initial widths,
+        # while keeping every column user-resizable via QHeaderView.Interactive.
+        for col_i in (0, 1, 2, 5, 6):
+            table.resizeColumnToContents(col_i)
+            table.setColumnWidth(col_i, table.columnWidth(col_i) + 12)
+        table.setColumnWidth(3, 240)
+        table.setColumnWidth(4, 300)
+        table.resizeRowsToContents()
+        table.horizontalHeader().sectionResized.connect(lambda *_: table.resizeRowsToContents())
         combo_sort.setCurrentIndex(0)
 
         layout.addWidget(table, stretch=1)
@@ -1815,14 +1845,32 @@ class CbmsmvDialog(QDialog):
         tab.setProperty("target_cols", target_cols)
         tab.setProperty("field_names", field_names)
 
-        # Title & count (Header above toolbar)
+        # Title, description & count (Header above toolbar)
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
         colors = self._get_theme_colors()
+        rule_desc = (rule.get("desc", "") if rule else "").strip()
+        if not rule_desc:
+            rule_desc = next(
+                (r.get("desc", "").strip() for r in getattr(self, "_rules", []) if r.get("id") == val_id),
+                "",
+            )
+
         lbl_vname = QLabel(f"<b>{check_name}</b>")
-        lbl_vname.setWordWrap(False)
-        lbl_vname.setToolTip(f"{check_name}\n(Validation ID: {val_id})")
+        lbl_vname.setWordWrap(True)
+        lbl_vname.setToolTip(
+            f"{check_name}\n{rule_desc}\n(Validation ID: {val_id})"
+            if rule_desc
+            else f"{check_name}\n(Validation ID: {val_id})"
+        )
         lbl_vname.setStyleSheet(f"font-size: 11px; color: {colors['title']};")
+        title_box.addWidget(lbl_vname)
+
+        if rule_desc and rule_desc.lower() != check_name.strip().lower():
+            lbl_vdesc = QLabel(rule_desc)
+            lbl_vdesc.setWordWrap(True)
+            lbl_vdesc.setStyleSheet(f"font-size: 10.5px; color: {colors['text_secondary']};")
+            title_box.addWidget(lbl_vdesc)
         
         success_col = "#3FB950" if self.is_dark else "#2F855A"
         danger_col = "#FC8181" if self.is_dark else "#C53030"
@@ -1839,7 +1887,6 @@ class CbmsmvDialog(QDialog):
         lbl_vcount.setWordWrap(False)
         lbl_vcount.setToolTip("Click row to zoom; double-click cell to edit in-place.")
         lbl_vcount.setStyleSheet(f"font-size: 10px; color: {colors['text_secondary']};")
-        title_box.addWidget(lbl_vname)
         title_box.addWidget(lbl_vcount)
         layout.addLayout(title_box)
 
@@ -2367,10 +2414,10 @@ class CbmsmvDialog(QDialog):
         if layer and layer.isValid():
             features = list(layer.getFeatures())
 
-            # mv_2027_hp_4a_longitude__duplicate uses native:joinbynearest (NEIGHBORS: 10), which
+            # mv_2027_hp_4b_1101_longitude__duplicate uses native:joinbynearest (NEIGHBORS: 10), which
             # emits one row per nearby neighbor. Keep only the first row per sf_fid so each
             # Building Point feature appears once in the table.
-            if str(val_id).strip().lower() == "mv_2027_hp_4a_longitude__duplicate":
+            if str(val_id).strip().lower() in ("mv_2027_hp_4b_1101_longitude__duplicate", "mv_2027_hp_4a_longitude__duplicate"):
                 _dedup_lmap = {f.name().lower(): f.name() for f in layer.fields()}
                 _dedup_fid_col = _dedup_lmap.get("sf_fid") or _dedup_lmap.get("fid")
                 _dedup_uuid_col = _dedup_lmap.get("sf_map_uuid") or _dedup_lmap.get("map_uuid")

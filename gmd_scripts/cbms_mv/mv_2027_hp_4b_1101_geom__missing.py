@@ -21,29 +21,28 @@ from qgis.core import (
     QgsGeometry,
     QgsWkbTypes,
     QgsCoordinateReferenceSystem,
-    QgsProviderRegistry,
-    QgsDistanceArea,
-    QgsPointXY,
 )
 from PyQt5.QtGui import QIcon
 from .. import gmdhelpers
 
 
 
-TARGET_FIELDS = ["sf_remarks"]
-SUGGESTED_FIX = ["delete_selected_features"]
 
-class mv_2027_hp_4c_remarks__invalid(QgsProcessingAlgorithm):
+TARGET_FIELDS = ["sf_longitude", "sf_latitude"]
+SUGGESTED_FIX = ["generate_point_geometry", "delete_selected_features"]
+
+class mv_2027_hp_4b_1101_geom__missing(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
+    BASE_LAYER = "BASE_LAYER"
     OUTPUT = "OUTPUT"
 
     def name(self) -> str:
-        return "mv_2027_hp_4c_remarks__invalid"
+        return "mv_2027_hp_4b_1101_geom__missing"
 
     def displayName(self) -> str:
-        return "mv_2027_hp_4c_remarks__invalid"
+        return "mv_2027_hp_4b_1101_geom__missing"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -53,8 +52,8 @@ class mv_2027_hp_4c_remarks__invalid(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of geotagged points with deletion or review remarks \n \n"
-            "Features with remarks value are flagged for review and/or deletion\n"
+            "List of geotagged points with empty geometry\n \n"
+            "Every geotagged point should have a corresponding point geometry.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
@@ -80,9 +79,19 @@ class mv_2027_hp_4c_remarks__invalid(QgsProcessingAlgorithm):
         )
 
         self.addParameter(
+            QgsProcessingParameterFile(
+                self.BASE_LAYER,
+                "BASE_LAYER (.gpkg file)",
+                behavior=QgsProcessingParameterFile.File,
+                extension="gpkg",
+                optional=False,
+            )
+        )
+
+        self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_4c_remarks__invalid",
+                "mv_2027_hp_4b_1101_geom__missing",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )
@@ -101,7 +110,7 @@ class mv_2027_hp_4c_remarks__invalid(QgsProcessingAlgorithm):
             "native:extractbyexpression",
             {
                 "INPUT": geojson_data,
-                "EXPRESSION": 'regexp_match(lower("sf_remarks"), \'delet|erase|remove|wrong tag|test\') > 0',
+                "EXPRESSION": 'is_empty_or_null($geometry) = True',
                 "OUTPUT": "memory:",
             },
             context=context,
@@ -126,6 +135,7 @@ class mv_2027_hp_4c_remarks__invalid(QgsProcessingAlgorithm):
             final_output.getFeatures(),
             feedback,
         )
+
 
     def createInstance(self):
         return self.__class__()

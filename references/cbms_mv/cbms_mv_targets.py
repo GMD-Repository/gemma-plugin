@@ -177,8 +177,8 @@ def resolve_target_columns(
     """
     targets = custom_target_fields or CBMS_MV_RULE_TARGET_FIELDS.get(val_id)
     if not targets:
-        # Fallback: extract target field from rule ID: mv_2027_hp_<section>_<field>__<type>
-        match = re.search(r"mv_\d+_[a-z0-9]+_[a-z0-9]+_(?P<field>.+?)__[a-z0-9]+", val_id)
+        # Fallback: extract target field from rule ID: mv_2027_hp_<section>[_<code>]_<field>__<type>
+        match = re.search(r"mv_\d+_[a-z0-9]+_[a-z0-9]+_(?:\d+_)?(?P<field>.+?)__[a-z0-9]+", val_id)
         if match:
             extracted = match.group("field")
             targets = [extracted]
@@ -226,7 +226,7 @@ def get_rule_workflow_info(val_id: str, flags: int = 0, status: str = "") -> Tup
     """
     clean_id = str(val_id).strip().lower()
 
-    if clean_id == "mv_2027_hp_1a_map_uuid__missing" or "hp_1a_map_uuid__missing" in clean_id:
+    if clean_id in ("mv_2027_hp_1a_1101_map_uuid__missing", "mv_2027_hp_1a_map_uuid__missing") or "hp_1a_1101_map_uuid__missing" in clean_id or "hp_1a_map_uuid__missing" in clean_id:
         return 0, "Phase 1: Missing Points & Links"
 
     if "duplicate" in clean_id or "deduplicate" in clean_id:
@@ -238,7 +238,7 @@ def get_rule_workflow_info(val_id: str, flags: int = 0, status: str = "") -> Tup
             sub = 20
         else:
             sub = 30
-    elif any(k in clean_id for k in ("hp_1a_map_uuid__missing", "hp_4a_map_uuid__missing", "missing_point", "geom__missing")) or ("missing" in clean_id and "map_uuid" in clean_id):
+    elif any(k in clean_id for k in ("hp_1a_1101_map_uuid__missing", "hp_1a_map_uuid__missing", "hp_4a_1101_map_uuid__missing", "hp_4a_map_uuid__missing", "missing_point", "geom__missing")) or ("missing" in clean_id and "map_uuid" in clean_id):
         phase_label = "Phase 2: Missing Points & Links"
         base_priority = 200
         if "hp_1a" in clean_id:
