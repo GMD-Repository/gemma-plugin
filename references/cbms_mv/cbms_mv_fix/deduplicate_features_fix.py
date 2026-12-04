@@ -2,7 +2,7 @@
 """
 CBMS Map Validation - Deduplicate Features Process
 Action: "Delete duplicate features (retain one)"
-Validation ID: mv_2027_hp_4a_longitude__duplicate
+Validation ID: mv_2027_hp_4b_1101_longitude__duplicate
 
 Checks all columns to see if features with duplicate coordinates are identical.
 Retains only one active feature and marks duplicate features as deleted by setting is_deleted to True.
@@ -69,7 +69,7 @@ except ImportError:
         _same_5_digits_after_dot,
     )
 
-FIX_ID = "mv_2027_hp_4a_longitude__duplicate"
+FIX_ID = "mv_2027_hp_4b_1101_longitude__duplicate"
 FIX_NAME = "Delete duplicate features (retain one)"
 FIX_DESCRIPTION = (
     "Checks all columns of features with duplicate coordinates to see if they are identical. "
@@ -905,7 +905,7 @@ def _run_fix_longitude_duplicate(
     **kwargs,
 ) -> Dict[str, Any]:
     """
-    Automated fix algorithm for mv_2027_hp_4a_longitude__duplicate:
+    Automated fix algorithm for mv_2027_hp_4b_1101_longitude__duplicate:
     Inspects features to check if all columns are identical.
     Retains only one feature without sf_status 'deleted', and marks all duplicate
     features as 'deleted' in sf_status / status.
@@ -913,7 +913,7 @@ def _run_fix_longitude_duplicate(
     if dialog is not None and table is not None and is_valid_qobject(dialog) and is_valid_qobject(table):
         return deduplicate_features(
             dialog,
-            "mv_2027_hp_4a_longitude__duplicate",
+            "mv_2027_hp_4b_1101_longitude__duplicate",
             error_layer or main_layer,
             table,
             process_all=(target_rows is None or len(target_rows) == 0),

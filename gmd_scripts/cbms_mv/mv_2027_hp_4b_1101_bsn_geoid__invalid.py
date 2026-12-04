@@ -1,3 +1,12 @@
+# ***************************************************************************
+# *                                                                         *
+# *   This program is free software; you can redistribute it and/or modify  *
+# *   it under the terms of the GNU General Public License as published by  *
+# *   the Free Software Foundation; either version 2 of the License, or     *
+# *   (at your option) any later version.                                   *
+# *                                                                         *
+# ***************************************************************************
+
 import os
 import json
 import processing
@@ -26,11 +35,10 @@ from PyQt5.QtGui import QIcon
 from .. import gmdhelpers
 
 
+TARGET_FIELDS = ["sf_bsn_geoid", "sf_bsn"]
+SUGGESTED_FIX = ["concatenate_bsn_geoid"]
 
-TARGET_FIELDS = ["sf_longitude", "sf_latitude", "x_geometry", "y_geometry"]
-SUGGESTED_FIX = ["copy_geometry_to_coordinates", "generate_point_geometry"]
-
-class mv_2027_hp_4b_geom__invalid(QgsProcessingAlgorithm):
+class mv_2027_hp_4b_1101_bsn_geoid__invalid(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
@@ -38,10 +46,10 @@ class mv_2027_hp_4b_geom__invalid(QgsProcessingAlgorithm):
     OUTPUT = "OUTPUT"
 
     def name(self) -> str:
-        return "mv_2027_hp_4b_geom__invalid"
+        return "mv_2027_hp_4b_1101_bsn_geoid__invalid"
 
     def displayName(self) -> str:
-        return "mv_2027_hp_4b_geom__invalid"
+        return "mv_2027_hp_4b_1101_bsn_geoid__invalid"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -51,12 +59,12 @@ class mv_2027_hp_4b_geom__invalid(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of geotagged points with mismatched values in the geometry and Longitude and Latitude columns \n \n"
-            "Values in the geometry of the geotagged points should be identical to the values in the Longitude and Latitude columns\n"
+            "List of geotagged points with invalid bsn_geoid\n \n"
+            "The bsn_geoid value of the geotagged point must not be NULL, must be exactly 19 characters long, and must contain the ea_geocode as a substring.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
-        
+
         self.addParameter(
             QgsProcessingParameterFile(
                 self.INPUT_DATA,
@@ -90,7 +98,7 @@ class mv_2027_hp_4b_geom__invalid(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_4b_geom__invalid",
+                "mv_2027_hp_4b_1101_bsn_geoid__invalid",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )
@@ -109,54 +117,7 @@ class mv_2027_hp_4b_geom__invalid(QgsProcessingAlgorithm):
             "native:extractbyexpression",
             {
                 "INPUT": geojson_data,
-                "EXPRESSION": (
-                    "is_empty_or_null($geometry) "
-                    "OR geometry_type($geometry) != 'Point' "
-                    'OR try(to_real("sf_longitude")) IS NULL '
-                    'OR try(to_real("sf_latitude")) IS NULL '
-                    'OR round(coalesce($x, x(centroid($geometry))), 7) != round(try(to_real("sf_longitude")), 7) '
-                    'OR round(coalesce($y, y(centroid($geometry))), 7) != round(try(to_real("sf_latitude")), 7)'
-                ),
-                "OUTPUT": "memory:",
-            },
-            context=context,
-            feedback=feedback,
-        )["OUTPUT"]
-
-        layer_with_x = processing.run(
-            "native:fieldcalculator",
-            {
-                "INPUT": filtered_layer,
-                "FIELD_NAME": "x_geometry",
-                "FIELD_TYPE": 2,  # String
-                "FIELD_LENGTH": 50,
-                "FIELD_PRECISION": 0,
-                "FORMULA": (
-                    "CASE "
-                    "WHEN is_empty_or_null($geometry) THEN 'No Geometry' "
-                    "ELSE coalesce(to_string($x), to_string(x(centroid($geometry))), 'No Geometry') "
-                    "END"
-                ),
-                "OUTPUT": "memory:",
-            },
-            context=context,
-            feedback=feedback,
-        )["OUTPUT"]
-
-        layer_with_xy = processing.run(
-            "native:fieldcalculator",
-            {
-                "INPUT": layer_with_x,
-                "FIELD_NAME": "y_geometry",
-                "FIELD_TYPE": 2,  # String
-                "FIELD_LENGTH": 50,
-                "FIELD_PRECISION": 0,
-                "FORMULA": (
-                    "CASE "
-                    "WHEN is_empty_or_null($geometry) THEN 'No Geometry' "
-                    "ELSE coalesce(to_string($y), to_string(y(centroid($geometry))), 'No Geometry') "
-                    "END"
-                ),
+                "EXPRESSION": '"sf_bsn_geoid" IS NULL OR length("sf_bsn_geoid") != 19 OR substr("sf_bsn_geoid", 1, 14) != "sf_ea_geocode"',
                 "OUTPUT": "memory:",
             },
             context=context,
@@ -164,8 +125,8 @@ class mv_2027_hp_4b_geom__invalid(QgsProcessingAlgorithm):
         )["OUTPUT"]
 
         final_output = gmdhelpers.select_mv(
-            layer_with_xy,
-            ["sf_longitude", "sf_latitude", "x_geometry", "y_geometry"],
+            filtered_layer,
+            [],
             context=context,
             feedback=feedback,
         )
@@ -181,7 +142,6 @@ class mv_2027_hp_4b_geom__invalid(QgsProcessingAlgorithm):
             final_output.getFeatures(),
             feedback,
         )
-
 
     def createInstance(self):
         return self.__class__()

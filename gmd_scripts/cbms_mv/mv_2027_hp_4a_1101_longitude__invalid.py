@@ -35,7 +35,7 @@ except (ImportError, ValueError):
 TARGET_FIELDS = ["sf_longitude", "sf_latitude"]
 SUGGESTED_FIX = ["copy_geometry_to_coordinates", "delete_selected_features"]
 
-class mv_2027_hp_4a_longitude__invalid(QgsProcessingAlgorithm):
+class mv_2027_hp_4a_1101_longitude__invalid(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
@@ -43,10 +43,10 @@ class mv_2027_hp_4a_longitude__invalid(QgsProcessingAlgorithm):
     OUTPUT = "OUTPUT"
 
     def name(self) -> str:
-        return "mv_2027_hp_4a_longitude__invalid"
+        return "mv_2027_hp_4a_1101_longitude__invalid"
 
     def displayName(self) -> str:
-        return "mv_2027_hp_4a_longitude__invalid"
+        return "mv_2027_hp_4a_1101_longitude__invalid"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -56,8 +56,8 @@ class mv_2027_hp_4a_longitude__invalid(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of geotagged points with XY values outside the bounds of the Philippines \n \n"
-            "XY values of the geotagged points must be within the upper and lower limits of the Philippines' coordinates\n"
+            "List of geotagged points with coordinates outside the bounds of the Philippines\n \n"
+            "The coordinates of the geotagged points must be within the upper and lower limits of the Philippines' boundaries.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
@@ -95,7 +95,7 @@ class mv_2027_hp_4a_longitude__invalid(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_4a_longitude__invalid",
+                "mv_2027_hp_4a_1101_longitude__invalid",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )

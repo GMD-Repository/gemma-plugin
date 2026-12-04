@@ -30,7 +30,7 @@ from .. import gmdhelpers
 TARGET_FIELDS = ["sf_longitude", "sf_latitude"]
 SUGGESTED_FIX = ["copy_geometry_to_coordinates"]
 
-class mv_2027_hp_4b_longitude__missing(QgsProcessingAlgorithm):
+class mv_2027_hp_4c_1101_longitude__missing(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
@@ -38,10 +38,10 @@ class mv_2027_hp_4b_longitude__missing(QgsProcessingAlgorithm):
     OUTPUT = "OUTPUT"
 
     def name(self) -> str:
-        return "mv_2027_hp_4b_longitude__missing"
+        return "mv_2027_hp_4c_1101_longitude__missing"
 
     def displayName(self) -> str:
-        return "mv_2027_hp_4b_longitude__missing"
+        return "mv_2027_hp_4c_1101_longitude__missing"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -51,8 +51,8 @@ class mv_2027_hp_4b_longitude__missing(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of geotagged points with NULL coordinates \n \n"
-            "Every geotagged point should not have NULL values in the Longitude and Latitude columns\n"
+            "List of geotagged points with NULL coordinates\n \n"
+            "Every geotagged point should not have NULL values in either of the Longitude and Latitude columns.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
@@ -90,7 +90,7 @@ class mv_2027_hp_4b_longitude__missing(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_4b_longitude__missing",
+                "mv_2027_hp_4c_1101_longitude__missing",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )

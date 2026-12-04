@@ -30,7 +30,7 @@ from .. import gmdhelpers
 TARGET_FIELDS = ["sf_longitude", "sf_latitude", "x_geometry", "y_geometry"]
 SUGGESTED_FIX = ["copy_geometry_to_coordinates", "generate_point_geometry"]
 
-class mv_2027_hp_4b_longitude__invalid(QgsProcessingAlgorithm):
+class mv_2027_hp_4b_1101_longitude__invalid(QgsProcessingAlgorithm):
 
     INPUT_DATA = "INPUT_DATA"
     INPUT_LAYER = "INPUT_LAYER"
@@ -38,10 +38,10 @@ class mv_2027_hp_4b_longitude__invalid(QgsProcessingAlgorithm):
     OUTPUT = "OUTPUT"
 
     def name(self) -> str:
-        return "mv_2027_hp_4b_longitude__invalid"
+        return "mv_2027_hp_4b_1101_longitude__invalid"
 
     def displayName(self) -> str:
-        return "mv_2027_hp_4b_longitude__invalid"
+        return "mv_2027_hp_4b_1101_longitude__invalid"
 
     def group(self) -> str:
         return "2027 CBMS"
@@ -51,8 +51,8 @@ class mv_2027_hp_4b_longitude__invalid(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:
         return (
-            "List of geotagged points whose Longitude and Latitude values are far from their geometry \n \n"
-            "The geometry of each geotagged point must match its Longitude and Latitude column values\n"
+            "List of geotagged points whose coordinates is not equal its geometry\n \n"
+            "The geometry values of a geotagged point must match its coordinates.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
@@ -90,7 +90,7 @@ class mv_2027_hp_4b_longitude__invalid(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
-                "mv_2027_hp_4b_longitude__invalid",
+                "mv_2027_hp_4b_1101_longitude__invalid",
                 QgsProcessing.TypeVectorAnyGeometry,
             )
         )

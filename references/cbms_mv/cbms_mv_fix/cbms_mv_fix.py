@@ -125,6 +125,10 @@ FIX_REGISTRY = {
         "name": HP_1A_FIX_NAME,
         "description": HP_1A_FIX_DESCRIPTION,
     },
+    "mv_2027_hp_1a_1101_map_uuid__missing": {
+        "name": HP_1A_FIX_NAME,
+        "description": HP_1A_FIX_DESCRIPTION,
+    },
     "mv_2027_hp_1a_map_uuid__missing": {
         "name": HP_1A_FIX_NAME,
         "description": HP_1A_FIX_DESCRIPTION,
@@ -151,7 +155,7 @@ FIX_ID = EA_FIX_ID
 FIX_NAME = EA_FIX_NAME
 FIX_DESCRIPTION = EA_FIX_DESCRIPTION
 
-FIX_ID_HP_1A = "mv_2027_hp_1a_map_uuid__missing"
+FIX_ID_HP_1A = "mv_2027_hp_1a_1101_map_uuid__missing"
 FIX_NAME_HP_1A = HP_1A_FIX_NAME
 FIX_DESCRIPTION_HP_1A = HP_1A_FIX_DESCRIPTION
 
@@ -203,16 +207,26 @@ _FIX_DISPATCH = {
     "update_coordinates_using_sf_longitude_and_sf_latitude": _run_fix_update_point_geometry,
     "update_geometry_using_sf_longitude_and_sf_latitude": _run_fix_update_point_geometry,
     # Validation IDs
+    "mv_2027_hp_4c_1101_geocode__missing": _run_fix_ea_geocode,
+    "mv_2027_hp_4c_1101_geocode_missing": _run_fix_ea_geocode,
     "mv_2027_hp_4b_ea_geocode__missing": _run_fix_ea_geocode,
     "mv_2027_hp_4b_ea_geocode_missing": _run_fix_ea_geocode,
+    "mv_2027_hp_1a_1101_map_uuid__missing": _run_fix_map_uuid_missing,
+    "mv_2027_hp_1a_1101_map_uuid_missing": _run_fix_map_uuid_missing,
     "mv_2027_hp_1a_map_uuid__missing": _run_fix_map_uuid_missing,
     "mv_2027_hp_1a_map_uuid_missing": _run_fix_map_uuid_missing,
+    "mv_2027_hp_4b_1101_bsn_geoid__invalid": _run_fix_bsn_geoid,
+    "mv_2027_hp_4b_1101_bsn_geoid_invalid": _run_fix_bsn_geoid,
     "mv_2027_hp_4b_bsn_geoid__invalid": _run_fix_bsn_geoid,
     "mv_2027_hp_4b_bsn_geoid_invalid": _run_fix_bsn_geoid,
     "mv_2027_hp_4b_bsn_geoid__missing": _run_fix_bsn_geoid,
     "mv_2027_hp_4b_bsn_geoid_missing": _run_fix_bsn_geoid,
+    "mv_2027_hp_4b_1101_longitude__duplicate": _run_fix_longitude_duplicate,
+    "mv_2027_hp_4b_1101_longitude_duplicate": _run_fix_longitude_duplicate,
     "mv_2027_hp_4a_longitude__duplicate": _run_fix_longitude_duplicate,
     "mv_2027_hp_4a_longitude_duplicate": _run_fix_longitude_duplicate,
+    "mv_2027_hp_1a_1101_map_uuid__invalid": _run_fix_copy_geometry_to_coordinates,
+    "mv_2027_hp_1b_1101_longitude__invalid": _run_fix_copy_geometry_to_coordinates,
     "mv_2027_hp_1a_map_uuid__invalid": _run_fix_copy_geometry_to_coordinates,
     "mv_2027_hp_1a_longitude__invalid": _run_fix_copy_geometry_to_coordinates,
     "mv_2027_hp_1a_latitude__invalid": _run_fix_copy_geometry_to_coordinates,
@@ -248,7 +262,7 @@ def run_fix(
         handler = _run_fix_update_datafile_coordinates
     elif any(k in clean for k in ("copy_geometry", "copy_geom", "geometry_to_coord")):
         handler = _run_fix_copy_geometry_to_coordinates
-    elif "ea_geocode" in clean:
+    elif "ea_geocode" in clean or "geocode" in clean:
         handler = _run_fix_ea_geocode
     elif any(k in clean for k in ("generate_point", "map_uuid")):
         handler = _run_fix_map_uuid_missing
