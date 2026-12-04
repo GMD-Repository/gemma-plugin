@@ -17,10 +17,6 @@ from .update_values_by_expression_fix import (
     update_values_by_expression,
     run_fix as _run_update_expr_fix,
 )
-from .move_point_on_canvas_fix import (
-    move_point_on_canvas,
-    run_fix as _run_move_point_fix,
-)
 from .add_justification_fix import (
     add_justification,
     run_fix as _run_add_justification_fix,
@@ -81,9 +77,6 @@ _DIRECT_FIX_MAP = {
     "mv_2027_hp_4c_1101_barangay_code_invalid": _run_update_expr_fix,
     "mv_2027_hp_4c_1101_ean_code_invalid": _run_update_expr_fix,
     "mv_2027_hp_4c_1101_bsn_code_invalid": _run_update_expr_fix,
-    "move_point_on_canvas": _run_move_point_fix,
-    "move_point": _run_move_point_fix,
-    "move_points": _run_move_point_fix,
     "add_justification": _run_add_justification_fix,
     "justify": _run_add_justification_fix,
     "justify_features": _run_add_justification_fix,
@@ -97,8 +90,6 @@ def get_fix_handler(val_id: str) -> Optional[Callable]:
     clean = str(val_id).strip().lower()
     if clean in _DIRECT_FIX_MAP:
         return _DIRECT_FIX_MAP[clean]
-    if any(k in clean for k in ("move_point", "vertex_tool")):
-        return _run_move_point_fix
     if any(k in clean for k in ("justification", "justify")):
         return _run_add_justification_fix
     if any(k in clean for k in ("expression", "by_expression", "update_values")):
@@ -137,7 +128,6 @@ __all__ = [
     "update_datafile_coordinates",
     "update_point_geometry",
     "update_values_by_expression",
-    "move_point_on_canvas",
     "add_justification",
     "get_fix_handler",
     "has_fix",

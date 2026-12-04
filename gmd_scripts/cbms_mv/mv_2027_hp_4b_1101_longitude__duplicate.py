@@ -28,8 +28,8 @@ from qgis.core import (
 from PyQt5.QtGui import QIcon
 from .. import gmdhelpers
 
-TARGET_FIELDS = ["sf_longitude", "sf_latitude"]
-SUGGESTED_FIX = ["deduplicate_features"]
+TARGET_FIELDS = ["sf_longitude", "sf_latitude", "datafile_count"]
+SUGGESTED_FIX = ["deduplicate_features", "copy_geometry_to_coordinates"]
 
 class mv_2027_hp_4b_1101_longitude__duplicate(QgsProcessingAlgorithm):
 
@@ -167,9 +167,14 @@ class mv_2027_hp_4b_1101_longitude__duplicate(QgsProcessingAlgorithm):
             feedback=feedback,
         )["OUTPUT"]
 
-        final_output = gmdhelpers.select_mv(
+        final_output_with_counts = gmdhelpers.attach_datafile_count(
             final_output_reprojected,
-            ["dup_sf_map_uuid", "dup_sf_longitude", "dup_sf_latitude", "distance"],
+            json_data,
+        )
+
+        final_output = gmdhelpers.select_mv(
+            final_output_with_counts,
+            ["datafile_count", "dup_sf_map_uuid", "dup_sf_longitude", "dup_sf_latitude", "distance"],
             context=context,
             feedback=feedback,
         )

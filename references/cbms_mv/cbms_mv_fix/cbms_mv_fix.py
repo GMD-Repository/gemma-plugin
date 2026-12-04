@@ -119,13 +119,6 @@ from .update_values_by_expression_fix import (
     _run_fix_update_values_by_expression,
     update_values_by_expression,
 )
-from .move_point_on_canvas_fix import (
-    FIX_DESCRIPTION as MOVE_PT_FIX_DESCRIPTION,
-    FIX_ID as MOVE_PT_FIX_ID,
-    FIX_NAME as MOVE_PT_FIX_NAME,
-    _run_fix_move_point_on_canvas,
-    move_point_on_canvas,
-)
 from .add_justification_fix import (
     FIX_DESCRIPTION as JUSTIFY_FIX_DESCRIPTION,
     FIX_ID as JUSTIFY_FIX_ID,
@@ -173,10 +166,6 @@ FIX_REGISTRY = {
     UPDATE_EXPR_FIX_ID: {
         "name": UPDATE_EXPR_FIX_NAME,
         "description": UPDATE_EXPR_FIX_DESCRIPTION,
-    },
-    MOVE_PT_FIX_ID: {
-        "name": MOVE_PT_FIX_NAME,
-        "description": MOVE_PT_FIX_DESCRIPTION,
     },
     JUSTIFY_FIX_ID: {
         "name": JUSTIFY_FIX_NAME,
@@ -246,8 +235,6 @@ _FIX_DISPATCH = {
     "update_values_by_expression": _run_fix_update_values_by_expression,
     "update_by_expression": _run_fix_update_values_by_expression,
     "expression_update": _run_fix_update_values_by_expression,
-    "move_point_on_canvas": _run_fix_move_point_on_canvas,
-    "move_point": _run_fix_move_point_on_canvas,
     "add_justification": _run_fix_add_justification,
     "justify": _run_fix_add_justification,
     # Validation IDs
@@ -298,8 +285,6 @@ def run_fix(
 
     if clean in _FIX_DISPATCH:
         handler = _FIX_DISPATCH[clean]
-    elif any(k in clean for k in ("move_point", "vertex_tool")):
-        handler = _run_fix_move_point_on_canvas
     elif any(k in clean for k in ("justification", "justify")):
         handler = _run_fix_add_justification
     elif any(k in clean for k in ("expression", "by_expression", "update_values")):
@@ -395,8 +380,6 @@ __all__ = [
     "update_point_geometry",
     "_run_fix_update_values_by_expression",
     "update_values_by_expression",
-    "_run_fix_move_point_on_canvas",
-    "move_point_on_canvas",
     "_run_fix_add_justification",
     "add_justification",
     "run_fix",

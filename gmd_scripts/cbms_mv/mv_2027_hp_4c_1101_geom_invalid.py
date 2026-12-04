@@ -28,7 +28,7 @@ from .. import gmdhelpers
 
 
 TARGET_FIELDS = ["sf_longitude", "sf_latitude", "CLUSTER_ID", "CLUSTER_SIZE", "sf_remarks"]
-SUGGESTED_FIX = ["move_point_on_canvas", "copy_geometry_to_coordinates", "add_justification"]
+SUGGESTED_FIX = ["copy_geometry_to_coordinates", "add_justification"]
 
 
 class mv_2027_hp_4c_1101_geom_invalid(QgsProcessingAlgorithm):

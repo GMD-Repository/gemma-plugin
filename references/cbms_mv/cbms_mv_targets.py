@@ -66,11 +66,6 @@ CBMS_MV_FIX_ACTIONS: Dict[str, Dict[str, Any]] = {
             "calculate_by_expression",
         ],
     },
-    "move_point_on_canvas": {
-        "label": "Move Point on Canvas",
-        "icon": "mActionMoveVertex.svg",
-        "aliases": ["move_point", "move_points", "vertex_tool"],
-    },
     "add_justification": {
         "label": "Add Justification",
         "icon": "mActionEditNote.svg",
