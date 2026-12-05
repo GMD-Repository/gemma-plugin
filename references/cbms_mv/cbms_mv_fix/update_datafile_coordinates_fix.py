@@ -218,6 +218,73 @@ def _run_fix_update_datafile_coordinates(
     fixed_count = 0
     skipped_count = 0
 
+    # Pre-index any loaded Form 2 vector layer(s) ONCE (eliminates O(N * M_csv) full scans)
+    _form2_sync_entries: List[Tuple[Any, int, int, Dict[int, int], Dict[str, int]]] = []
+    if dialog and hasattr(dialog, "project") and dialog.project:
+        for lyr in dialog.project.mapLayers().values():
+            if lyr and lyr.isValid() and lyr.name().startswith("Form 2 ("):
+                f2_flds = lyr.fields()
+                f2_names = f2_flds.names() if hasattr(f2_flds, "names") else []
+                f2_lon_idx = next(
+                    (f2_flds.indexOf(c) for c in ("x_current", "df_x_current", "longitude", "longitud") if f2_flds.indexOf(c) != -1),
+                    -1,
+                )
+                f2_lat_idx = next(
+                    (f2_flds.indexOf(c) for c in ("y_current", "df_y_current", "latitude", "latitud") if f2_flds.indexOf(c) != -1),
+                    -1,
+                )
+                if f2_lon_idx == -1 and f2_lat_idx == -1:
+                    continue
+                if not lyr.isEditable():
+                    try:
+                        lyr.startEditing()
+                    except Exception:
+                        pass
+                fid_map: Dict[int, int] = {}
+                uuid_map: Dict[str, int] = {}
+                has_df_fid = "df_fid" in f2_names
+                u_cols = [c for c in ("map_uuid", "df_map_uuid", "uuid", "mapid") if c in f2_names]
+                try:
+                    for f2_f in lyr.getFeatures():
+                        f_id_i = int(f2_f.id())
+                        fid_map[f_id_i] = f_id_i
+                        if has_df_fid:
+                            try:
+                                v_df = f2_f["df_fid"]
+                                if v_df is not None and v_df != NULL and str(v_df).strip().lstrip("-").isdigit():
+                                    fid_map[int(str(v_df).strip())] = f_id_i
+                            except Exception:
+                                pass
+                        for uc in u_cols:
+                            try:
+                                vu = f2_f[uc]
+                                if vu is not None and vu != NULL and str(vu).strip():
+                                    uuid_map.setdefault(str(vu).strip().lower(), f_id_i)
+                                    break
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                _form2_sync_entries.append((lyr, f2_lon_idx, f2_lat_idx, fid_map, uuid_map))
+
+    def _sync_form2_layers_fast(df_fid_raw: Any, uuid_raw: str, lon_s: str, lat_s: str) -> None:
+        df_i = None
+        if df_fid_raw is not None and str(df_fid_raw).strip().lstrip("-").isdigit():
+            try:
+                df_i = int(str(df_fid_raw).strip())
+            except (ValueError, TypeError):
+                df_i = None
+        u_l = str(uuid_raw or "").strip().lower()
+        for f2_lyr, lon_i, lat_i, fid_m, uuid_m in _form2_sync_entries:
+            target_f2_id = fid_m.get(df_i) if df_i is not None else None
+            if target_f2_id is None and u_l:
+                target_f2_id = uuid_m.get(u_l)
+            if target_f2_id is not None:
+                if lon_i != -1:
+                    f2_lyr.changeAttributeValue(target_f2_id, lon_i, lon_s)
+                if lat_i != -1:
+                    f2_lyr.changeAttributeValue(target_f2_id, lat_i, lat_s)
+
     # Branch A: Process by selected table rows (UI selection scope)
     if rows_to_process and table is not None and is_valid_qobject(table):
         # Build table column map for header lookups
@@ -374,33 +441,8 @@ def _run_fix_update_datafile_coordinates(
                 except Exception:
                     pass
 
-            # Synchronize loaded Form 2 vector layer if present in project
-            if dialog and hasattr(dialog, "project") and dialog.project:
-                for lyr in dialog.project.mapLayers().values():
-                    if lyr.name().startswith("Form 2 ("):
-                        f2_fields = lyr.fields().names() if hasattr(lyr.fields(), "names") else []
-                        f2_lon_idx = lyr.fields().indexOf("longitude")
-                        f2_lat_idx = lyr.fields().indexOf("latitude")
-                        if f2_lon_idx != -1 or f2_lat_idx != -1:
-                            if not lyr.isEditable():
-                                try:
-                                    lyr.startEditing()
-                                except Exception:
-                                    pass
-                            for f2_feat in lyr.getFeatures():
-                                matched = False
-                                if df_f is not None and (f2_feat.id() == df_f or ("df_fid" in f2_fields and f2_feat["df_fid"] == df_f)):
-                                    matched = True
-                                elif row_uuid and ("map_uuid" in f2_fields and str(f2_feat["map_uuid"]).strip().lower() == row_uuid.lower()):
-                                    matched = True
-                                elif row_uuid and ("uuid" in f2_fields and str(f2_feat["uuid"]).strip().lower() == row_uuid.lower()):
-                                    matched = True
-                                if matched:
-                                    if f2_lon_idx != -1:
-                                        lyr.changeAttributeValue(f2_feat.id(), f2_lon_idx, lon_str)
-                                    if f2_lat_idx != -1:
-                                        lyr.changeAttributeValue(f2_feat.id(), f2_lat_idx, lat_str)
-                                    break
+            # Synchronize loaded Form 2 vector layer if present in project (O(1) pre-indexed lookup)
+            _sync_form2_layers_fast(df_f, row_uuid, lon_str, lat_str)
 
             # Direct synchronization with dialog pending JSON/CSV edits buffer
             if dialog and hasattr(dialog, "_pending_json_edits"):
@@ -561,10 +603,8 @@ def _run_fix_update_datafile_coordinates(
                     cand_ef_keys.discard("")
                     cand_ef_keys_lower = {k.lower() for k in cand_ef_keys}
                     matched_ef = (
-                        bool(ef_ids & clean_target_fids)
-                        or (bool(ef_uuid) and ef_uuid.lower() in clean_target_uuids)
-                        or bool(cand_ef_keys & target_keys_set)
-                        or bool(cand_ef_keys_lower & target_keys_lower)
+                        bool(ef_ids & feat_ids)
+                        or (bool(ef_uuid) and bool(feat_uuid) and ef_uuid.lower() == feat_uuid.lower())
                     )
                     if matched_ef:
                         if idx_err_lon != -1:
@@ -573,33 +613,8 @@ def _run_fix_update_datafile_coordinates(
                             error_layer.changeAttributeValue(ef.id(), idx_err_lat, lat_str)
                         break
 
-            # Synchronize loaded Form 2 vector layer if present in project
-            if dialog and hasattr(dialog, "project") and dialog.project:
-                for lyr in dialog.project.mapLayers().values():
-                    if lyr.name().startswith("Form 2 ("):
-                        f2_fields = lyr.fields().names() if hasattr(lyr.fields(), "names") else []
-                        f2_lon_idx = lyr.fields().indexOf("longitude")
-                        f2_lat_idx = lyr.fields().indexOf("latitude")
-                        if f2_lon_idx != -1 or f2_lat_idx != -1:
-                            if not lyr.isEditable():
-                                try:
-                                    lyr.startEditing()
-                                except Exception:
-                                    pass
-                            for f2_feat in lyr.getFeatures():
-                                matched = False
-                                if df_fid_val is not None and (f2_feat.id() == df_fid_val or ("df_fid" in f2_fields and f2_feat["df_fid"] == df_fid_val)):
-                                    matched = True
-                                elif feat_uuid and ("map_uuid" in f2_fields and str(f2_feat["map_uuid"]).strip().lower() == feat_uuid.lower()):
-                                    matched = True
-                                elif feat_uuid and ("uuid" in f2_fields and str(f2_feat["uuid"]).strip().lower() == feat_uuid.lower()):
-                                    matched = True
-                                if matched:
-                                    if f2_lon_idx != -1:
-                                        lyr.changeAttributeValue(f2_feat.id(), f2_lon_idx, lon_str)
-                                    if f2_lat_idx != -1:
-                                        lyr.changeAttributeValue(f2_feat.id(), f2_lat_idx, lat_str)
-                                    break
+            # Synchronize loaded Form 2 vector layer if present in project (O(1) pre-indexed lookup)
+            _sync_form2_layers_fast(df_fid_val, feat_uuid, lon_str, lat_str)
 
             # Direct synchronization with dialog pending JSON/CSV edits buffer
             if dialog and hasattr(dialog, "_pending_json_edits"):

@@ -314,6 +314,37 @@ def delete_selected_features(
             total_items=total_to_del,
         )
 
+    _del_main_layer = (
+        dialog._get_or_load_main_building_layer()
+        if (dialog and hasattr(dialog, "_get_or_load_main_building_layer"))
+        else None
+    )
+    _del_main_edit = False
+    _del_err_edit = False
+    _del_main_blocked = False
+    _del_err_blocked = False
+    if _del_main_layer and _del_main_layer.isValid():
+        try:
+            if not _del_main_layer.isEditable():
+                _del_main_layer.startEditing()
+            if _del_main_layer.isEditable():
+                _del_main_blocked = _del_main_layer.blockSignals(True)
+                _del_main_layer.beginEditCommand("Delete Selected Features")
+                _del_main_edit = True
+        except Exception:
+            pass
+    if layer and layer.isValid() and layer is not _del_main_layer:
+        try:
+            if not layer.isEditable():
+                layer.startEditing()
+            if layer.isEditable():
+                _del_err_blocked = layer.blockSignals(True)
+                layer.beginEditCommand("Delete Selected Features")
+                _del_err_edit = True
+        except Exception:
+            pass
+    _del_step = max(1, total_to_del // 25)
+
     try:
         for idx_i, r in enumerate(checked_rows, start=1):
             item0 = table.item(r, 0)
@@ -371,7 +402,7 @@ def delete_selected_features(
                 deleted_count += 1
             else:
                 unmatched_count += 1
-            if hasattr(dialog, "_update_process_progress") and (idx_i % 5 == 0 or idx_i == total_to_del):
+            if hasattr(dialog, "_update_process_progress") and (idx_i % _del_step == 0 or idx_i == total_to_del):
                 dialog._update_process_progress(idx_i, total_items=total_to_del)
 
         # Synchronize all other rows in the table that share any seen_unique_keys
@@ -398,6 +429,24 @@ def delete_selected_features(
                                 if hasattr(dialog, "_style_table_cell"):
                                     dialog._style_table_cell(cell_item, "deleted")
     finally:
+        if _del_main_edit and _del_main_layer and _del_main_layer.isValid():
+            try:
+                _del_main_layer.endEditCommand()
+            except Exception:
+                pass
+            try:
+                _del_main_layer.blockSignals(_del_main_blocked)
+            except Exception:
+                pass
+        if _del_err_edit and layer and layer.isValid():
+            try:
+                layer.endEditCommand()
+            except Exception:
+                pass
+            try:
+                layer.blockSignals(_del_err_blocked)
+            except Exception:
+                pass
         if hasattr(dialog, "_suppress_dirty_ui_refresh"):
             dialog._suppress_dirty_ui_refresh = False
         if was_sorting_enabled and hasattr(table, "setSortingEnabled"):
@@ -963,6 +1012,16 @@ def restore_selected_features(
             total_items=total_to_restore,
         )
 
+    main_edit_started = False
+    prev_main_blocked = False
+    if main_layer and main_layer.isValid() and main_layer.isEditable():
+        try:
+            prev_main_blocked = main_layer.blockSignals(True)
+            main_layer.beginEditCommand("Restore Selected Features")
+            main_edit_started = True
+        except Exception:
+            pass
+    _res_step = max(1, total_to_restore // 25)
     try:
         for idx_i, r in enumerate(checked_rows, start=1):
             item0 = table.item(r, 0)
@@ -1006,9 +1065,18 @@ def restore_selected_features(
                 unmatched_count += 1
 
             item0.setCheckState(Qt.Unchecked)
-            if hasattr(dialog, "_update_process_progress") and (idx_i % 5 == 0 or idx_i == total_to_restore):
+            if hasattr(dialog, "_update_process_progress") and (idx_i % _res_step == 0 or idx_i == total_to_restore):
                 dialog._update_process_progress(idx_i, total_items=total_to_restore)
     finally:
+        if main_edit_started and main_layer and main_layer.isValid():
+            try:
+                main_layer.endEditCommand()
+            except Exception:
+                pass
+            try:
+                main_layer.blockSignals(prev_main_blocked)
+            except Exception:
+                pass
         if hasattr(dialog, "_suppress_dirty_ui_refresh"):
             dialog._suppress_dirty_ui_refresh = False
         if was_sorting and hasattr(table, "setSortingEnabled"):
