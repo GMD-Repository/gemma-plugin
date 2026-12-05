@@ -11,20 +11,227 @@ this tool are self-contained within references/cbms_mv.
 Algorithms are dynamically discovered from gmd_scripts/cbms_mv.
 """
 
+import os
+import sys
+import ast
+import json
+import csv
+import datetime
+import tempfile
+from typing import Optional, List, Dict, Any, Tuple, Callable
+
+from qgis.core import (
+    Qgis,
+    NULL,
+    QgsProject,
+    QgsVectorLayer,
+    QgsMapLayer,
+    QgsApplication,
+    QgsMessageLog,
+    QgsSettings,
+    QgsProcessingAlgorithm,
+    QgsProcessingContext,
+    QgsProcessingFeedback,
+    QgsProcessingUtils,
+    QgsProviderRegistry,
+    QgsFeature,
+    QgsFeatureRequest,
+    QgsField,
+    QgsGeometry,
+    QgsPointXY,
+    QgsRectangle,
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsPalLayerSettings,
+    QgsVectorLayerSimpleLabeling,
+    QgsTextFormat,
+    QgsTextBufferSettings,
+    QgsWkbTypes,
+)
+from qgis.gui import QgsFileWidget
 try:
-    from .cbmsmv_ui_helpers import *  # noqa: F401,F403
-    from .cbmsmv_pages_mixin import CbmsmvPagesMixin
-    from .cbmsmv_map_view_mixin import CbmsmvMapViewMixin
-    from .cbmsmv_results_mixin import CbmsmvResultsMixin
-    from .cbmsmv_actions_mixin import CbmsmvActionsMixin
-    from .cbmsmv_persistence_mixin import CbmsmvPersistenceMixin
+    from qgis.gui import QgsMapCanvas, QgsRubberBand, QgsMapToolPan, QgsMapToolEmitPoint
+except ImportError:
+    QgsMapCanvas = None
+    QgsRubberBand = None
+    QgsMapToolPan = None
+    QgsMapToolEmitPoint = None
+from qgis.PyQt.QtCore import Qt, QTimer, pyqtSignal, QSize, QEvent, QEventLoop, QObject, QVariant, QPoint
+from qgis.PyQt.QtGui import QIcon, QColor, QBrush, QFont, QTextCursor, QKeySequence, QPalette, QCursor
+from qgis.PyQt.QtWidgets import (
+    QDialog,
+    QVBoxLayout,
+    QHBoxLayout,
+    QGridLayout,
+    QLabel,
+    QPushButton,
+    QGroupBox,
+    QCheckBox,
+    QRadioButton,
+    QButtonGroup,
+    QTabWidget,
+    QStackedWidget,
+    QSplitter,
+    QWidget,
+    QFrame,
+    QMessageBox,
+    QProgressBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
+    QAbstractItemView,
+    QLineEdit,
+    QTextEdit,
+    QScrollArea,
+    QSizePolicy,
+    QToolButton,
+    QFileDialog,
+    QApplication,
+    QShortcut,
+    QDockWidget,
+    QComboBox,
+    QMenu,
+    QStyle,
+)
+try:
+    from qgis.PyQt.QtWidgets import QAction, QActionGroup
+except ImportError:
+    try:
+        from qgis.PyQt.QtGui import QAction, QActionGroup
+    except ImportError:
+        from PyQt5.QtWidgets import QAction, QActionGroup
+
+try:
+    import processing
+except ImportError:
+    processing = None
+
+SETTINGS_KEY_FORM2 = "gemma/cbmsmv/form2_csv_path"
+SETTINGS_KEY_FORM2_LEGACY = "gemma/cbmsmv/form2_json_path"
+SETTINGS_KEY_POINTS = "gemma/cbmsmv/points_geojson_path"
+SETTINGS_KEY_BASE = "gemma/cbmsmv/base_gpkg_path"
+SETTINGS_KEY_LOAD_INPUTS = "gemma/cbmsmv/load_inputs_in_layers"
+SETTINGS_KEY_SELECTED_RULES = "gemma/cbmsmv/selected_rules"
+
+try:
+    from ...gmd_scripts.gmdhelpers import load_cbms_json_to_layer, load_cbms_csv_to_layer
 except (ImportError, ValueError):
-    from cbmsmv_ui_helpers import *  # noqa: F401,F403
-    from cbmsmv_pages_mixin import CbmsmvPagesMixin
-    from cbmsmv_map_view_mixin import CbmsmvMapViewMixin
-    from cbmsmv_results_mixin import CbmsmvResultsMixin
-    from cbmsmv_actions_mixin import CbmsmvActionsMixin
-    from cbmsmv_persistence_mixin import CbmsmvPersistenceMixin
+    try:
+        from gmd_scripts.gmdhelpers import load_cbms_json_to_layer, load_cbms_csv_to_layer
+    except (ImportError, ValueError):
+        _plugin_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        if _plugin_root not in sys.path:
+            sys.path.insert(0, _plugin_root)
+        from gmd_scripts.gmdhelpers import load_cbms_json_to_layer, load_cbms_csv_to_layer
+
+try:
+    from qgis.PyQt import sip
+except ImportError:
+    try:
+        import sip
+    except ImportError:
+        sip = None
+
+
+def is_valid_qobject(obj) -> bool:
+    """Safely check whether a Qt C++ wrapper object is still alive and not deleted."""
+    if obj is None:
+        return False
+    if sip is not None:
+        try:
+            return not sip.isdeleted(obj)
+        except (RuntimeError, TypeError, AttributeError):
+            return False
+    try:
+        obj.objectName()
+        return True
+    except (RuntimeError, AttributeError):
+        return False
+
+
+def ensure_processing_initialized():
+    """Ensure QGIS core Processing providers (including 'native') are registered and available."""
+    try:
+        from qgis.core import QgsApplication
+        reg = QgsApplication.processingRegistry()
+        if reg and (not reg.providerById("native") or not reg.algorithmById("native:refactorfields")):
+            from processing.core.Processing import Processing
+            Processing.initialize()
+    except Exception:
+        pass
+
+
+def _is_empty_val(v) -> bool:
+    """Check if an attribute value is empty, None, or NULL."""
+    if v is None or v == NULL:
+        return True
+    s = str(v).strip()
+    return not s or s.lower() in ("null", "none")
+
+
+try:
+    from .cbmsmv_review_dock import CbmsMvReviewDock
+except (ImportError, ValueError):
+    try:
+        from cbmsmv_review_dock import CbmsMvReviewDock
+    except (ImportError, ValueError):
+        _ref_dir = os.path.dirname(__file__)
+        if _ref_dir not in sys.path:
+            sys.path.insert(0, _ref_dir)
+        from cbmsmv_review_dock import CbmsMvReviewDock
+
+try:
+    from .cbms_mv_fix import get_fix_handler, has_fix, make_unique_feature_key
+except (ImportError, ValueError):
+    try:
+        from cbms_mv_fix import get_fix_handler, has_fix, make_unique_feature_key
+    except (ImportError, ValueError):
+        _fix_dir = os.path.join(os.path.dirname(__file__), "cbms_mv_fix")
+        if _fix_dir not in sys.path:
+            sys.path.insert(0, _fix_dir)
+        try:
+            from cbms_mv_fix import get_fix_handler, has_fix, make_unique_feature_key
+        except Exception:
+            get_fix_handler = lambda v: None
+            has_fix = lambda v: False
+            make_unique_feature_key = lambda f, u: f"{f}_{u}" if (f and u) else (f"{f}_" if f else (f"_{u}" if u else ""))
+
+try:
+    from .cbms_mv_targets import (
+        resolve_target_columns,
+        CBMS_MV_RULE_TARGET_FIELDS,
+        CBMS_MV_FIX_ACTIONS,
+        normalize_fix_action_id,
+        resolve_suggested_fixes,
+        CBMS_MV_CATEGORIES,
+        get_rule_category,
+        get_category_info,
+        get_rule_workflow_info,
+    )
+except (ImportError, ValueError):
+    try:
+        from cbms_mv_targets import (
+            resolve_target_columns,
+            CBMS_MV_RULE_TARGET_FIELDS,
+            CBMS_MV_FIX_ACTIONS,
+            normalize_fix_action_id,
+            resolve_suggested_fixes,
+            CBMS_MV_CATEGORIES,
+            get_rule_category,
+            get_category_info,
+            get_rule_workflow_info,
+        )
+    except Exception:
+        resolve_target_columns = lambda v, f, c=None: []
+        CBMS_MV_RULE_TARGET_FIELDS = {}
+        CBMS_MV_FIX_ACTIONS = {}
+        normalize_fix_action_id = lambda v: None
+        resolve_suggested_fixes = lambda c=None: []
+        CBMS_MV_CATEGORIES = {}
+        get_rule_category = lambda v: "other"
+        get_category_info = lambda k: {"label": k.title(), "desc": "", "icon": "mActionOptions.svg"}
+        get_rule_workflow_info = lambda v, f=0: (5000000, "Phase 5: Other Checks")
+
 
 # ---------------------------------------------------------------------------
 # Dynamic Rule Discovery from gmd_scripts/cbms_mv
@@ -129,14 +336,161 @@ def discover_cbms_mv_rules(cbms_mv_dir: str) -> List[Dict[str, Any]]:
     return rules
 
 
-class CbmsmvDialog(
-    CbmsmvPagesMixin,
-    CbmsmvMapViewMixin,
-    CbmsmvResultsMixin,
-    CbmsmvActionsMixin,
-    CbmsmvPersistenceMixin,
-    QDialog,
-):
+class ProcessingFeedbackBridge(QgsProcessingFeedback):
+    """Bridges QGIS Processing feedback messages to the dialog log console."""
+
+    def __init__(self, log_info_fn, log_warn_fn, log_err_fn):
+        super().__init__()
+        self.log_info_fn = log_info_fn
+        self.log_warn_fn = log_warn_fn
+        self.log_err_fn = log_err_fn
+
+    def pushInfo(self, info: str):
+        if info and self.log_info_fn:
+            self.log_info_fn(info)
+
+    def reportError(self, error: str, fatalError: bool = False):
+        if error:
+            if fatalError and self.log_err_fn:
+                self.log_err_fn(error)
+            elif self.log_warn_fn:
+                self.log_warn_fn(error)
+
+
+# ---------------------------------------------------------------------------
+# Horizontal Mouse Wheel Filter (Shift + Mouse Scroll Support on Windows)
+# ---------------------------------------------------------------------------
+class HorizontalScrollWheelFilter(QObject):
+    """
+    Event filter enabling Shift + Mouse Wheel horizontal scrolling
+    for QAbstractItemView tables on Windows / Qt.
+    """
+    def __init__(self, parent_view: QAbstractItemView):
+        super().__init__(parent_view)
+        self.view = parent_view
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel:
+            if event.modifiers() & Qt.ShiftModifier:
+                delta_y = event.angleDelta().y()
+                delta_x = event.angleDelta().x()
+                # On Windows, physical mouse scroll with Shift delivers vertical delta (delta_y != 0, delta_x == 0).
+                # Redirect this to the horizontal scrollbar.
+                if delta_y != 0 and delta_x == 0:
+                    h_bar = self.view.horizontalScrollBar()
+                    if h_bar and (h_bar.isVisible() or h_bar.maximum() > 0):
+                        step = h_bar.singleStep() or 20
+                        num_steps = int(delta_y / 120)
+                        if num_steps == 0:
+                            num_steps = 1 if delta_y > 0 else -1
+                        # Wheel up (delta_y > 0) -> scroll left (decrease value)
+                        # Wheel down (delta_y < 0) -> scroll right (increase value)
+                        h_bar.setValue(h_bar.value() - num_steps * max(step * 3, 30))
+                        event.accept()
+                        return True
+        return super().eventFilter(obj, event)
+
+
+def enable_shift_scroll(table: QAbstractItemView):
+    """Attach HorizontalScrollWheelFilter to table, viewport, and header."""
+    if not table:
+        return
+    flt = HorizontalScrollWheelFilter(table)
+    table.installEventFilter(flt)
+    if table.viewport():
+        table.viewport().installEventFilter(flt)
+    if hasattr(table, "horizontalHeader") and table.horizontalHeader():
+        table.horizontalHeader().installEventFilter(flt)
+    table._shift_scroll_filter = flt
+
+
+# ---------------------------------------------------------------------------
+# Custom Sortable Table Widget Item (Numeric & Priority Ranking)
+# ---------------------------------------------------------------------------
+class SortableTableWidgetItem(QTableWidgetItem):
+    """
+    QTableWidgetItem supporting numeric and custom rank comparisons via Qt.UserRole
+    before falling back to standard string comparison.
+    """
+    def __lt__(self, other):
+        if isinstance(other, QTableWidgetItem):
+            my_val = self.data(Qt.UserRole)
+            other_val = other.data(Qt.UserRole)
+            if my_val is not None and other_val is not None:
+                try:
+                    return my_val < other_val
+                except TypeError:
+                    pass
+        return super().__lt__(other)
+
+
+class FeatureTableWidgetItem(QTableWidgetItem):
+    """
+    QTableWidgetItem for validation feature tables across all category tabs.
+    Performs numeric comparison when both cell strings represent numbers (e.g., df_fid,
+    sf_fid, coordinates, distances, counts), keeps NULL/empty values grouped consistently,
+    and falls back to case-insensitive text comparison.
+    """
+    _EMPTY_TOKENS = {"", "null", "none", "nan"}
+
+    def __lt__(self, other):
+        if not isinstance(other, QTableWidgetItem):
+            return super().__lt__(other)
+        s_a = self.text().strip()
+        s_b = other.text().strip()
+        empty_a = s_a.lower() in self._EMPTY_TOKENS
+        empty_b = s_b.lower() in self._EMPTY_TOKENS
+        if empty_a and empty_b:
+            return False
+        if empty_a:
+            return False
+        if empty_b:
+            return True
+        try:
+            return int(s_a) < int(s_b)
+        except (ValueError, TypeError):
+            try:
+                return float(s_a) < float(s_b)
+            except (ValueError, TypeError):
+                return s_a.lower() < s_b.lower()
+
+class CbmsmvDockWidget(QDockWidget):
+    """
+    Dedicated QDockWidget wrapper for docking the CBMS MV tool into QGIS.
+    Tracks user closure explicitly via closeEvent to prevent spurious closes
+    during drag-and-drop undocking or floating.
+    """
+    closed = pyqtSignal()
+
+    def __init__(self, title: str, parent: Optional[QWidget] = None):
+        if parent is not None and not isinstance(parent, QWidget):
+            parent = None
+        super().__init__(title, parent)
+
+    def resizeEvent(self, event):
+        """Ensure contained widget recalibrates dynamic frame dimensions when dock/floating window is resized."""
+        super().resizeEvent(event)
+        try:
+            w = self.widget()
+            if w and is_valid_qobject(w):
+                w.setGeometry(self.rect())
+                if w.layout():
+                    w.layout().activate()
+                w.updateGeometry()
+                w.update()
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        """Emit closed signal when user clicks the [X] button on the dock widget."""
+        try:
+            self.closed.emit()
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+
+class CbmsmvDialog(QDialog):
     """
     2027 CBMS Form 2 Map Validation (CBMS MV) Dialog UI.
     Provides three core tabs:
@@ -200,49 +554,45 @@ class CbmsmvDialog(
         self.context = QgsProcessingContext()
         self.context.setProject(self.project)
 
-        self._move_point_undo_stack: List[Dict[str, Any]] = []
-
-        self._setup_dialog_icon()
-        self._init_ui()
-
-        # Parent all scoped shortcuts to _central_container so they keep working in both Window & Dock modes
-        shortcut_host = getattr(self, "_central_container", None) or self
-        self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), shortcut_host)
+        # Scoped Ctrl+S shortcut for saving changes without conflicting with QGIS global shortcuts
+        self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
         self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._save_shortcut.activated.connect(self._on_shortcut_save)
 
-        self._recenter_next_shortcut = QShortcut(QKeySequence("Ctrl+Space"), shortcut_host)
+        # Scoped Recenter Points & Map View shortcuts
+        self._recenter_next_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
         self._recenter_next_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._recenter_next_shortcut.activated.connect(lambda: self._recenter_step_row(1))
 
-        self._recenter_prev_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Space"), shortcut_host)
+        self._recenter_prev_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Space"), self)
         self._recenter_prev_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._recenter_prev_shortcut.activated.connect(lambda: self._recenter_step_row(-1))
 
-        self._move_point_shortcut = QShortcut(QKeySequence("Ctrl+M"), shortcut_host)
+        self._move_point_shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
         self._move_point_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._move_point_shortcut.activated.connect(self._on_shortcut_toggle_move_point)
 
-        self._undo_move_shortcut = QShortcut(QKeySequence("Ctrl+Z"), shortcut_host)
+        self._move_point_undo_stack: List[Dict[str, Any]] = []
+        self._undo_move_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
         self._undo_move_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._undo_move_shortcut.activated.connect(self._on_shortcut_undo_move)
 
-        self._esc_move_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), shortcut_host)
-        self._esc_move_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self._esc_move_shortcut.activated.connect(self._on_shortcut_escape_move_point)
-
-        self._shortcuts_f1 = QShortcut(QKeySequence("F1"), shortcut_host)
+        # Scoped Keyboard Shortcuts Cheat-Sheet triggers (F1 and Ctrl+/)
+        self._shortcuts_f1 = QShortcut(QKeySequence("F1"), self)
         self._shortcuts_f1.setContext(Qt.WidgetWithChildrenShortcut)
         self._shortcuts_f1.activated.connect(self._show_shortcuts_dialog)
 
-        self._shortcuts_slash = QShortcut(QKeySequence("Ctrl+/"), shortcut_host)
+        self._shortcuts_slash = QShortcut(QKeySequence("Ctrl+/"), self)
         self._shortcuts_slash.setContext(Qt.WidgetWithChildrenShortcut)
         self._shortcuts_slash.activated.connect(self._show_shortcuts_dialog)
 
-        self._auto_style_shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), shortcut_host)
+        # Scoped 1-click Auto-Style Layers shortcut (Package Style Loader)
+        self._auto_style_shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), self)
         self._auto_style_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._auto_style_shortcut.activated.connect(lambda: self._quick_auto_style_layers(reorder=False))
 
+        self._setup_dialog_icon()
+        self._init_ui()
         self._apply_styling()
         self._load_saved_settings()
         self.refresh_rules()
@@ -1436,16 +1786,2514 @@ class CbmsmvDialog(
         self.results_stack.setCurrentIndex(1)
         self.results_tab_widget.setCurrentIndex(0)
 
+    def _get_deleted_building_features(
+        self, count_only: bool = False
+    ) -> Tuple[Optional[QgsVectorLayer], List[QgsFeature]]:
+        """
+        Fast, NoGeometry query returning (main_layer, list of soft-deleted features where is_deleted is True).
+        Uses native QgsFeatureRequest expression filtering + NoGeometry + attribute subset to avoid lag.
+        """
+        main_layer = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+        if not main_layer or not main_layer.isValid():
+            return None, []
+
+        del_col = None
+        del_idx = -1
+        for idx, fld in enumerate(main_layer.fields()):
+            if fld.name().lower() in ("is_deleted", "sf_is_deleted"):
+                del_col = fld.name()
+                del_idx = idx
+                break
+        if not del_col:
+            return main_layer, []
+
+        req = QgsFeatureRequest()
+        req.setFlags(QgsFeatureRequest.NoGeometry)
+        req.setFilterExpression(
+            f'"{del_col}" IS TRUE OR lower(to_string("{del_col}")) IN (\'true\', \'1\', \'t\', \'yes\', \'deleted\')'
+        )
+        if count_only and del_idx != -1:
+            req.setSubsetOfAttributes([del_idx])
+
+        try:
+            deleted_feats = list(main_layer.getFeatures(req))
+        except Exception:
+            try:
+                from .cbms_mv_fix.delete_selected_features_fix import _is_deleted_val
+            except ImportError:
+                from cbms_mv_fix.delete_selected_features_fix import _is_deleted_val
+            fb_req = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+            if count_only and del_idx != -1:
+                fb_req.setSubsetOfAttributes([del_idx])
+            deleted_feats = [f for f in main_layer.getFeatures(fb_req) if _is_deleted_val(f[del_col])]
+
+        return main_layer, deleted_feats
+
+    def _refresh_deleted_records_button(self) -> int:
+        """Update the top-bar 'Restore Deleted (N)' button count using a fast NoGeometry query."""
+        if not is_valid_qobject(self) or not hasattr(self, "btn_restore_deleted"):
+            return 0
+        _, deleted_feats = self._get_deleted_building_features(count_only=True)
+        del_count = len(deleted_feats)
+        if hasattr(self, "main_stack") and self.main_stack.currentIndex() == 2:
+            self.btn_restore_deleted.setText("Back to Results")
+            return del_count
+        restore_ic = QgsApplication.getThemeIcon("mActionUndo.svg")
+        if not restore_ic.isNull():
+            self.btn_restore_deleted.setIcon(restore_ic)
+        self.btn_restore_deleted.setText(
+            f"Deleted Features ({del_count:,})" if del_count > 0 else "Deleted Features"
+        )
+        self.btn_restore_deleted.setToolTip(
+            f"{del_count:,} soft-deleted Building Point(s) (is_deleted = true). Click to review and restore."
+            if del_count > 0
+            else "No soft-deleted Building Points (is_deleted = true) found."
+        )
+        return del_count
+
+    def _create_page_deleted(self) -> QWidget:
+        """Create the lightweight, reusable in-window Restore Deleted View (Page 2 of main_stack)."""
+        colors = self._get_theme_colors()
+        page = QWidget()
+        page.setObjectName("pageDeleted")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
+
+        # Header Card
+        header_box = QFrame(page)
+        header_box.setStyleSheet(f"""
+            QFrame {{
+                background-color: {colors['surface_elevated']};
+                border: 1px solid {colors['border']};
+                border-radius: 6px;
+            }}
+        """)
+        header_l = QVBoxLayout(header_box)
+        header_l.setContentsMargins(10, 8, 10, 8)
+        header_l.setSpacing(2)
+
+        lbl_title = QLabel("Soft-Deleted Building Points (is_deleted = true)")
+        lbl_title.setStyleSheet(f"font-weight: bold; font-size: 12px; color: {colors['title']}; border: none;")
+        header_l.addWidget(lbl_title)
+
+        self._lbl_deleted_sub = QLabel("No soft-deleted features loaded.")
+        self._lbl_deleted_sub.setWordWrap(True)
+        self._lbl_deleted_sub.setStyleSheet(f"font-size: 11px; color: {colors['text_secondary']}; border: none;")
+        header_l.addWidget(self._lbl_deleted_sub)
+        layout.addWidget(header_box)
+
+        # Toolbar
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
+
+        self._edit_deleted_filter = QLineEdit(page)
+        self._edit_deleted_filter.setPlaceholderText("Filter deleted rows...")
+        self._edit_deleted_filter.setClearButtonEnabled(True)
+        self._edit_deleted_filter.setMaximumWidth(240)
+        toolbar.addWidget(self._edit_deleted_filter)
+
+        self._btn_deleted_select_all = QPushButton("Select All", page)
+        sel_all_ic = QgsApplication.getThemeIcon("mActionSelectAll.svg")
+        if not sel_all_ic.isNull():
+            self._btn_deleted_select_all.setIcon(sel_all_ic)
+        self._btn_deleted_select_all.setCursor(Qt.PointingHandCursor)
+        toolbar.addWidget(self._btn_deleted_select_all)
+
+        self._btn_deleted_restore = QPushButton("Restore Selected", page)
+        restore_ic = QgsApplication.getThemeIcon("mActionUndo.svg")
+        if not restore_ic.isNull():
+            self._btn_deleted_restore.setIcon(restore_ic)
+        self._btn_deleted_restore.setCursor(Qt.PointingHandCursor)
+        self._btn_deleted_restore.setEnabled(False)
+        self._btn_deleted_restore.setToolTip("Set is_deleted = false for all checked/selected rows")
+        self._btn_deleted_restore.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                font-weight: bold;
+                padding: 5px 10px;
+                border-radius: 4px;
+                border: 1px solid {colors['accent_light_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
+        toolbar.addWidget(self._btn_deleted_restore)
+
+        self._btn_deleted_discard = QPushButton("Discard", page)
+        self._btn_deleted_discard.setObjectName("btnDiscardChanges")
+        if not restore_ic.isNull():
+            self._btn_deleted_discard.setIcon(restore_ic)
+        self._btn_deleted_discard.setVisible(False)
+        self._btn_deleted_discard.setEnabled(False)
+        self._btn_deleted_discard.setCursor(Qt.PointingHandCursor)
+        self._btn_deleted_discard.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['danger_bg']};
+                color: {colors['danger_text']};
+                font-weight: bold;
+                padding: 5px 10px;
+                border-radius: 4px;
+                border: 1px solid {colors['danger_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['danger_hover']};
+                color: {colors['danger_active_text']};
+            }}
+        """)
+        self._btn_deleted_discard.clicked.connect(
+            lambda: (self._prompt_discard_confirmation(), self._populate_deleted_page())
+            if hasattr(self, "_prompt_discard_confirmation")
+            else None
+        )
+        toolbar.addWidget(self._btn_deleted_discard)
+
+        self._btn_deleted_save = QPushButton("Save Changes", page)
+        self._btn_deleted_save.setObjectName("btnSaveChanges")
+        save_ic = QgsApplication.getThemeIcon("mActionSaveEdits.svg")
+        if not save_ic.isNull():
+            self._btn_deleted_save.setIcon(save_ic)
+        self._btn_deleted_save.setCursor(Qt.PointingHandCursor)
+        self._btn_deleted_save.setToolTip("Save restored building point changes to disk (Ctrl+S)")
+        self._btn_deleted_save.setEnabled(False)
+        self._btn_deleted_save.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                font-weight: bold;
+                padding: 5px 12px;
+                border-radius: 4px;
+                border: 1px solid {colors['accent_light_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
+        toolbar.addWidget(self._btn_deleted_save)
+
+        toolbar.addStretch(1)
+
+        btn_back = QPushButton("Back to Results", page)
+        back_ic = QgsApplication.getThemeIcon("mActionShowTable.svg")
+        if not back_ic.isNull():
+            btn_back.setIcon(back_ic)
+        btn_back.setCursor(Qt.PointingHandCursor)
+        btn_back.clicked.connect(self._switch_to_results)
+        toolbar.addWidget(btn_back)
+
+        layout.addLayout(toolbar)
+
+        # Reusable Table (lazily populated when switching to Page 2)
+        self._deleted_table = QTableWidget(0, 0, page)
+        self._deleted_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._deleted_table.setAlternatingRowColors(True)
+        self._deleted_table.verticalHeader().setVisible(True)
+        self._deleted_table.verticalHeader().setCursor(Qt.PointingHandCursor)
+        self._deleted_table.verticalHeader().setToolTip("Click row number to select row, toggle checkbox, and zoom to feature")
+        self._deleted_main_layer = None
+
+        def _sync_restore_btn():
+            t = self._deleted_table
+            if not is_valid_qobject(t) or not is_valid_qobject(self._btn_deleted_restore):
+                return
+            cnt = sum(
+                1 for r in range(t.rowCount())
+                if not t.isRowHidden(r) and t.item(r, 0) and t.item(r, 0).checkState() == Qt.Checked
+            )
+            self._btn_deleted_restore.setText(f"Restore Selected ({cnt})" if cnt > 0 else "Restore Selected")
+            self._btn_deleted_restore.setEnabled(cnt > 0)
+
+        self._sync_deleted_restore_btn = _sync_restore_btn
+
+        def _zoom_to_del_row(r: int):
+            t = self._deleted_table
+            ml = self._deleted_main_layer
+            it0 = t.item(r, 0)
+            if not it0 or not ml or not ml.isValid():
+                return
+            fid_val = it0.data(Qt.UserRole)
+            try:
+                fid_int = int(fid_val)
+                feat_obj = ml.getFeature(fid_int)
+                if self._is_builtin_map_view_visible():
+                    if feat_obj and feat_obj.isValid():
+                        self._schedule_feature_preview(ml, feat_obj)
+                    self.lbl_footer_status.setText(f"Focused deleted feature FID #{fid_int} in Map View")
+                elif self.iface:
+                    canvas = self.iface.mapCanvas()
+                    self.iface.setActiveLayer(ml)
+                    ml.selectByIds([fid_int])
+                    if ml.isSpatial() and feat_obj and feat_obj.isValid():
+                        self._zoom_main_canvas_to_feature(ml, feat_obj)
+                        canvas.flashFeatureIds(ml, [fid_int])
+                    self.lbl_footer_status.setText(f"Zoomed to deleted feature FID #{fid_int} in '{ml.name()}'")
+            except Exception:
+                pass
+
+        def _sync_del_row_checkbox(row_idx: int, from_header: bool = False):
+            t = self._deleted_table
+            if t.property("is_populating"):
+                return
+            item0 = t.item(row_idx, 0)
+            if not item0:
+                return
+            modifiers = QApplication.keyboardModifiers() if QApplication else Qt.NoModifier
+            is_multi_modifier = bool(modifiers & (Qt.ShiftModifier | Qt.ControlModifier))
+            sel_rows = (
+                sorted(set(idx.row() for idx in t.selectionModel().selectedRows()))
+                if t.selectionModel()
+                else [row_idx]
+            )
+            is_multi_selection = is_multi_modifier or (len(sel_rows) > 1 and row_idx in sel_rows)
+
+            t.setProperty("is_populating", True)
+            try:
+                if is_multi_selection:
+                    rows_to_check = sel_rows if (row_idx in sel_rows and len(sel_rows) > 1) else [row_idx]
+                    for r in rows_to_check:
+                        it = t.item(r, 0)
+                        if it:
+                            it.setCheckState(Qt.Checked)
+                else:
+                    is_already_only_checked = (
+                        item0.checkState() == Qt.Checked
+                        and sum(
+                            1 for r in range(t.rowCount())
+                            if t.item(r, 0) and t.item(r, 0).checkState() == Qt.Checked
+                        ) == 1
+                    )
+                    if from_header and is_already_only_checked:
+                        item0.setCheckState(Qt.Unchecked)
+                    else:
+                        for r in range(t.rowCount()):
+                            it = t.item(r, 0)
+                            if it:
+                                it.setCheckState(Qt.Checked if r == row_idx else Qt.Unchecked)
+            finally:
+                t.setProperty("is_populating", False)
+
+            _sync_restore_btn()
+            _zoom_to_del_row(row_idx)
+
+        def _on_del_item_changed(item):
+            if self._deleted_table.property("is_populating"):
+                return
+            if item.column() == 0:
+                _sync_restore_btn()
+
+        def _on_del_row_clicked(item):
+            if item.column() > 0:
+                _sync_del_row_checkbox(item.row(), from_header=False)
+            else:
+                _zoom_to_del_row(item.row())
+
+        def _on_del_select_all():
+            t = self._deleted_table
+            visible = [r for r in range(t.rowCount()) if not t.isRowHidden(r)]
+            all_chk = all(t.item(r, 0) and t.item(r, 0).checkState() == Qt.Checked for r in visible) if visible else False
+            state = Qt.Unchecked if all_chk else Qt.Checked
+            t.setProperty("is_populating", True)
+            try:
+                for r in visible:
+                    it0 = t.item(r, 0)
+                    if it0:
+                        it0.setCheckState(state)
+            finally:
+                t.setProperty("is_populating", False)
+            self._btn_deleted_select_all.setText("Select None" if state == Qt.Checked else "Select All")
+            _sync_restore_btn()
+
+        def _on_del_filter(text: str):
+            t = self._deleted_table
+            q = text.strip().lower()
+            t.setUpdatesEnabled(False)
+            try:
+                for r in range(t.rowCount()):
+                    if not q:
+                        t.setRowHidden(r, False)
+                        continue
+                    hit = any(
+                        t.item(r, c) and q in t.item(r, c).text().lower()
+                        for c in range(1, t.columnCount())
+                    )
+                    t.setRowHidden(r, not hit)
+            finally:
+                t.setUpdatesEnabled(True)
+            _sync_restore_btn()
+
+        def _on_restore_clicked():
+            t = self._deleted_table
+            _restore_total = 0
+            if is_valid_qobject(t):
+                for _r in range(t.rowCount()):
+                    _it0 = t.item(_r, 0)
+                    if _it0 is not None and _it0.checkState() == Qt.Checked:
+                        _restore_total += 1
+            self._start_process_progress(
+                "Restoring selected deleted features...",
+                initial=0,
+                total_items=max(_restore_total, 1),
+            )
+            try:
+                from .cbms_mv_fix.delete_selected_features_fix import restore_selected_features
+                restore_selected_features(
+                    self, self._deleted_main_layer, self._deleted_table, btn_restore_selected=self._btn_deleted_restore
+                )
+                _sync_restore_btn()
+                getattr(self, "_update_save_discard_ui_state", lambda: None)()
+            finally:
+                self._finish_process_progress()
+
+        self._deleted_table.itemChanged.connect(_on_del_item_changed)
+        self._deleted_table.itemClicked.connect(_on_del_row_clicked)
+        self._deleted_table.verticalHeader().sectionClicked.connect(lambda row: _sync_del_row_checkbox(row, from_header=True))
+        self._deleted_table.horizontalHeader().sectionClicked.connect(lambda col: _on_del_select_all() if col == 0 else None)
+        self._btn_deleted_select_all.clicked.connect(_on_del_select_all)
+        self._btn_deleted_restore.clicked.connect(_on_restore_clicked)
+        self._btn_deleted_save.clicked.connect(lambda: self._prompt_save_confirmation(None))
+        self._edit_deleted_filter.textChanged.connect(_on_del_filter)
+
+        layout.addWidget(self._deleted_table, stretch=1)
+        return page
+
+    def _populate_deleted_page(self) -> None:
+        """Lazily populate the in-window Restore Deleted table using fast NoGeometry filtering."""
+        if not is_valid_qobject(self) or not hasattr(self, "_deleted_table"):
+            return
+        colors = self._get_theme_colors()
+        main_layer, deleted_feats = self._get_deleted_building_features(count_only=False)
+        self._deleted_main_layer = main_layer
+        t = self._deleted_table
+
+        t.setUpdatesEnabled(False)
+        t.blockSignals(True)
+        t.setSortingEnabled(False)
+        t.setProperty("is_populating", True)
+        try:
+            t.clearContents()
+            if not main_layer or not main_layer.isValid():
+                t.setRowCount(0)
+                t.setColumnCount(0)
+                self._lbl_deleted_sub.setText(
+                    "Please select a valid Building Points (.geojson) file in Configuration first."
+                )
+                self._btn_deleted_select_all.setEnabled(False)
+                return
+
+            all_fields = [f.name() for f in main_layer.fields()]
+            priority_order = ["map_uuid", "bsn_geoid", "ea_geocode", "is_deleted", "longitude", "latitude", "en_code", "remarks"]
+            ordered_fields = [fn for fn in priority_order if fn in all_fields]
+            for fn in all_fields:
+                if fn not in ordered_fields:
+                    ordered_fields.append(fn)
+
+            headers = ["", "fid"] + ordered_fields
+            t.setColumnCount(len(headers))
+            t.setHorizontalHeaderLabels(headers)
+            t.setRowCount(len(deleted_feats))
+            t.setColumnWidth(0, 38)
+
+            flds_lower = {fn.lower(): fn for fn in ordered_fields}
+            uuid_col_name = flds_lower.get("map_uuid") or flds_lower.get("sf_map_uuid") or flds_lower.get("uuid")
+
+            for r_idx, feat in enumerate(deleted_feats):
+                f_id = feat.id()
+                u_raw = feat[uuid_col_name] if uuid_col_name else ""
+                u_str = "" if (u_raw is None or u_raw == NULL) else str(u_raw).strip()
+
+                chk = QTableWidgetItem()
+                chk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
+                chk.setCheckState(Qt.Unchecked)
+                chk.setData(Qt.UserRole, f_id)
+                chk.setData(Qt.UserRole + 1, u_str)
+                chk.setData(Qt.UserRole + 6, f_id)
+                chk.setData(Qt.UserRole + 7, u_str)
+                t.setItem(r_idx, 0, chk)
+
+                fid_item = FeatureTableWidgetItem(str(f_id))
+                fid_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                t.setItem(r_idx, 1, fid_item)
+
+                for c_offset, fname in enumerate(ordered_fields):
+                    raw_v = feat[fname]
+                    val_str = "" if (raw_v is None or raw_v == NULL) else str(raw_v)
+                    it = QTableWidgetItem(val_str)
+                    it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    if fname.lower() in ("is_deleted", "sf_is_deleted"):
+                        self._style_table_cell(it, "deleted")
+                    t.setItem(r_idx, c_offset + 2, it)
+
+            self._lbl_deleted_sub.setText(
+                f"<b style='color:{colors['danger_text']};'>{len(deleted_feats):,}</b> deleted feature(s) in Building Points (.geojson). "
+                "Click a row to select & zoom on the map; click 'Restore Selected', then 'Save Changes'."
+                if deleted_feats
+                else "No soft-deleted Building Points (is_deleted = true) found."
+            )
+            self._btn_deleted_select_all.setText("Select All")
+            self._btn_deleted_select_all.setEnabled(len(deleted_feats) > 0)
+            self._edit_deleted_filter.clear()
+        finally:
+            t.setSortingEnabled(True)
+            t.setProperty("is_populating", False)
+            t.blockSignals(False)
+            t.setUpdatesEnabled(True)
+
+        self._sync_deleted_restore_btn()
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
 
     # -----------------------------------------------------------------------
     # Page 3: Recenter Building Points View (Active GeoJSON Features)
     # -----------------------------------------------------------------------
+    def _create_page_recenter(self) -> QWidget:
+        """Create the lightweight, low-RAM in-window Recenter Points view (Page 3 of main_stack)."""
+        colors = self._get_theme_colors()
+        page = QWidget()
+        page.setObjectName("pageRecenter")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
 
+        # Header Card
+        header_box = QFrame(page)
+        header_box.setStyleSheet(f"""
+            QFrame {{
+                background-color: {colors['surface_elevated']};
+                border: 1px solid {colors['border']};
+                border-radius: 6px;
+            }}
+        """)
+        header_l = QVBoxLayout(header_box)
+        header_l.setContentsMargins(10, 8, 10, 8)
+        header_l.setSpacing(2)
+
+        lbl_title = QLabel("Recenter Building Points (Active Features)")
+        lbl_title.setStyleSheet(f"font-weight: bold; font-size: 12px; color: {colors['title']}; border: none;")
+        header_l.addWidget(lbl_title)
+
+        self._lbl_recenter_sub = QLabel(
+            "0 / 0 reviewed • 0 moved • Shortcuts: Ctrl+Space (Next), Ctrl+Shift+Space (Prev), Ctrl+M (Move Point)"
+        )
+        self._lbl_recenter_sub.setWordWrap(True)
+        self._lbl_recenter_sub.setStyleSheet(f"font-size: 11px; color: {colors['text_secondary']}; border: none;")
+        header_l.addWidget(self._lbl_recenter_sub)
+        layout.addWidget(header_box)
+
+        # Toolbar
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
+
+        self._edit_recenter_filter = QLineEdit(page)
+        self._edit_recenter_filter.setPlaceholderText("Filter FID, map_uuid, ea_geocode, bsn, remarks...")
+        self._edit_recenter_filter.setClearButtonEnabled(True)
+        self._edit_recenter_filter.setMinimumWidth(160)
+        self._edit_recenter_filter.textChanged.connect(self._apply_recenter_filter)
+        toolbar.addWidget(self._edit_recenter_filter, stretch=1)
+
+        self._combo_recenter_state = QComboBox(page)
+        self._combo_recenter_state.addItem("All", "all")
+        self._combo_recenter_state.addItem("Pending Only", "pending")
+        self._combo_recenter_state.addItem("Moved Only", "moved")
+        self._combo_recenter_state.addItem("Reviewed Only", "reviewed")
+        self._combo_recenter_state.setToolTip("Filter features by recentering session state")
+        self._combo_recenter_state.currentIndexChanged.connect(self._apply_recenter_filter)
+        toolbar.addWidget(self._combo_recenter_state)
+
+        self._btn_recenter_prev = QPushButton("Prev", page)
+        prev_ic = QgsApplication.getThemeIcon("mActionBack.svg")
+        if not prev_ic.isNull():
+            self._btn_recenter_prev.setIcon(prev_ic)
+        self._btn_recenter_prev.setCursor(Qt.PointingHandCursor)
+        self._btn_recenter_prev.setToolTip("Go to previous visible feature (Ctrl+Shift+Space)")
+        self._btn_recenter_prev.clicked.connect(lambda: self._recenter_step_row(-1))
+        toolbar.addWidget(self._btn_recenter_prev)
+
+        self._btn_recenter_next = QPushButton("Next", page)
+        next_ic = QgsApplication.getThemeIcon("mActionForward.svg")
+        if not next_ic.isNull():
+            self._btn_recenter_next.setIcon(next_ic)
+        self._btn_recenter_next.setCursor(Qt.PointingHandCursor)
+        self._btn_recenter_next.setToolTip("Go to next visible feature (Ctrl+Space)")
+        self._btn_recenter_next.clicked.connect(lambda: self._recenter_step_row(1))
+        toolbar.addWidget(self._btn_recenter_next)
+
+        is_dirty = self._has_unsaved_changes()
+
+        self._btn_recenter_discard = QPushButton("Discard", page)
+        self._btn_recenter_discard.setObjectName("btnDiscardChanges")
+        discard_ic = QgsApplication.getThemeIcon("mActionUndo.svg")
+        if not discard_ic.isNull():
+            self._btn_recenter_discard.setIcon(discard_ic)
+        self._btn_recenter_discard.setCursor(Qt.PointingHandCursor)
+        self._btn_recenter_discard.setToolTip("Discard all unsaved edits and restore records to their last saved state")
+        self._btn_recenter_discard.setVisible(is_dirty)
+        self._btn_recenter_discard.setEnabled(is_dirty)
+        self._btn_recenter_discard.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['danger_bg']};
+                color: {colors['danger_text']};
+                font-weight: bold;
+                padding: 5px 10px;
+                border-radius: 4px;
+                border: 1px solid {colors['danger_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['danger_hover']};
+                color: {colors['danger_active_text']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
+        self._btn_recenter_discard.clicked.connect(self._on_recenter_discard_clicked)
+        toolbar.addWidget(self._btn_recenter_discard)
+
+        self._btn_recenter_save = QPushButton("Save Changes", page)
+        self._btn_recenter_save.setObjectName("btnSaveChanges")
+        save_ic = QgsApplication.getThemeIcon("mActionSaveEdits.svg")
+        if not save_ic.isNull():
+            self._btn_recenter_save.setIcon(save_ic)
+        self._btn_recenter_save.setCursor(Qt.PointingHandCursor)
+        self._btn_recenter_save.setToolTip("Commit edits on GeoJSON to disk (Ctrl+S)")
+        self._btn_recenter_save.setEnabled(is_dirty)
+        self._btn_recenter_save.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                font-weight: bold;
+                padding: 5px 12px;
+                border-radius: 4px;
+                border: 1px solid {colors['accent_light_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
+        self._btn_recenter_save.clicked.connect(lambda: self._prompt_save_confirmation(None))
+        toolbar.addWidget(self._btn_recenter_save)
+
+        layout.addLayout(toolbar)
+
+        # Compact 8-column Table (low-RAM friendly)
+        self._recenter_table = QTableWidget(page)
+        self._recenter_table.setColumnCount(8)
+        self._recenter_table.setHorizontalHeaderLabels([
+            "State",
+            "FID",
+            "map_uuid",
+            "ea_geocode",
+            "bsn",
+            "longitude",
+            "latitude",
+            "remarks",
+        ])
+        self._recenter_table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self._recenter_table.horizontalHeader().setStretchLastSection(True)
+        self._recenter_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._recenter_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._recenter_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._recenter_table.setAlternatingRowColors(True)
+        self._recenter_table.verticalHeader().setVisible(True)
+        self._recenter_table.setSortingEnabled(True)
+        enable_shift_scroll(self._recenter_table)
+
+        self._recenter_table.cellClicked.connect(lambda r, _c: self._recenter_focus_row(r))
+        self._recenter_table.verticalHeader().sectionClicked.connect(lambda r: self._recenter_focus_row(r))
+        layout.addWidget(self._recenter_table, stretch=1)
+
+        self._recenter_main_layer: Optional[QgsVectorLayer] = None
+        self._recenter_states: Dict[int, str] = {}  # fid -> "Pending" | "Reviewed" | "Moved"
+        self._recenter_moved_coords: Dict[int, Tuple[str, str, str]] = {}  # fid -> (map_uuid, lon, lat)
+        self._recenter_current_fid: Optional[int] = None
+
+        return page
+
+    def _on_recenter_discard_clicked(self) -> None:
+        """Discard unsaved GeoJSON edits from Recenter Points and refresh table coordinates."""
+        if self._prompt_discard_confirmation(None):
+            if hasattr(self, "_recenter_moved_coords"):
+                self._recenter_moved_coords.clear()
+            self._populate_recenter_page()
+
+    def _sync_recentered_coords_to_form2(
+        self,
+        moved_coords: Dict[int, Tuple[str, str, str]],
+    ) -> Tuple[bool, int, int, str]:
+        """
+        Sync recentered GeoJSON coordinates (longitude, latitude) into all matching
+        map_uuid rows of the Form 2 CSV/JSON datafile on disk.
+        Returns (success, matched_rows_updated, unmatched_points_count, message).
+        """
+        form2_path = self.file_form2.filePath().strip() if hasattr(self, "file_form2") else ""
+        if not form2_path or not os.path.exists(form2_path):
+            return False, 0, 0, "Form 2 Data File is not configured or does not exist on disk."
+
+        # Build uuid_lower -> (lon_str, lat_str)
+        uuid_to_coords: Dict[str, Tuple[str, str]] = {}
+        blank_uuid_pts = 0
+        for _fid, (u_raw, lon_s, lat_s) in (moved_coords or {}).items():
+            u_clean = str(u_raw or "").strip().lower()
+            if not u_clean:
+                blank_uuid_pts += 1
+                continue
+            uuid_to_coords[u_clean] = (str(lon_s), str(lat_s))
+
+        if not uuid_to_coords:
+            return True, 0, blank_uuid_pts, "No moved points with a valid map_uuid to sync."
+
+        matched_uuids = set()
+        updated_rows = 0
+
+        if form2_path.lower().endswith(".csv"):
+            try:
+                with open(form2_path, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.reader(f)
+                    try:
+                        header = next(reader)
+                    except StopIteration:
+                        return False, 0, len(uuid_to_coords), "Form 2 CSV file is empty."
+                    rows = list(reader)
+            except Exception as e:
+                return False, 0, len(uuid_to_coords), f"Failed to read Form 2 CSV file:\n{e}"
+
+            header_lower = [h.strip().lower() for h in header]
+            uuid_idx = None
+            for cand in ("mapid", "df_mapid", "map_uuid", "df_map_uuid", "uuid", "df_uuid"):
+                if cand in header_lower:
+                    uuid_idx = header_lower.index(cand)
+                    break
+            if uuid_idx is None:
+                return False, 0, len(uuid_to_coords), "Form 2 CSV has no map_uuid/mapid column."
+
+            x_indices = [
+                i for i, h in enumerate(header_lower)
+                if h in ("x_current", "df_x_current", "longitude", "df_longitude")
+            ]
+            y_indices = [
+                i for i, h in enumerate(header_lower)
+                if h in ("y_current", "df_y_current", "latitude", "df_latitude")
+            ]
+            if not x_indices and not y_indices:
+                return False, 0, len(uuid_to_coords), "Form 2 CSV has no coordinate columns (x_current/y_current)."
+
+            updated_var_idx = header_lower.index("updated_columns") if "updated_columns" in header_lower else None
+            if updated_var_idx is None:
+                header.append("updated_columns")
+                header_lower.append("updated_columns")
+                updated_var_idx = len(header) - 1
+                for r in rows:
+                    r.append("")
+
+            for row in rows:
+                if uuid_idx >= len(row):
+                    continue
+                row_uuid = str(row[uuid_idx]).strip().lower()
+                if row_uuid not in uuid_to_coords:
+                    continue
+                lon_s, lat_s = uuid_to_coords[row_uuid]
+                while len(row) < len(header):
+                    row.append("")
+                changed_cols: List[str] = []
+                for xi in x_indices:
+                    row[xi] = lon_s
+                    col_n = header[xi]
+                    changed_cols.append(col_n[3:] if col_n.lower().startswith("df_") else col_n)
+                for yi in y_indices:
+                    row[yi] = lat_s
+                    col_n = header[yi]
+                    changed_cols.append(col_n[3:] if col_n.lower().startswith("df_") else col_n)
+                if changed_cols and updated_var_idx is not None:
+                    existing_val = str(row[updated_var_idx]).strip()
+                    existing_tokens = [t.strip() for t in existing_val.split("|") if t.strip()]
+                    row[updated_var_idx] = "|".join(list(dict.fromkeys(existing_tokens + changed_cols)))
+                matched_uuids.add(row_uuid)
+                updated_rows += 1
+
+            if updated_rows > 0:
+                tmp_file = form2_path + ".tmp"
+                try:
+                    with open(tmp_file, "w", encoding="utf-8", newline="") as f:
+                        writer = csv.writer(f)
+                        writer.writerow(header)
+                        writer.writerows(rows)
+                    try:
+                        os.replace(tmp_file, form2_path)
+                    except PermissionError:
+                        with open(form2_path, "w", encoding="utf-8", newline="") as f:
+                            writer = csv.writer(f)
+                            writer.writerow(header)
+                            writer.writerows(rows)
+                except PermissionError as e:
+                    return False, 0, len(uuid_to_coords), (
+                        f"Permission denied while writing Form 2 CSV:\n{e}\n\n"
+                        "Please close Microsoft Excel (or any app viewing this CSV) and try again."
+                    )
+                except Exception as e:
+                    return False, 0, len(uuid_to_coords), f"Error writing Form 2 CSV:\n{e}"
+                finally:
+                    if os.path.exists(tmp_file):
+                        try:
+                            os.remove(tmp_file)
+                        except Exception:
+                            pass
+        elif form2_path.lower().endswith(".json"):
+            try:
+                with open(form2_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception as e:
+                return False, 0, len(uuid_to_coords), f"Failed to read Form 2 JSON file:\n{e}"
+
+            records = []
+            if isinstance(data, list):
+                records = data
+            elif isinstance(data, dict):
+                for key in ("records", "features", "data", "cover_page"):
+                    if key in data and isinstance(data[key], list):
+                        records = data[key]
+                        break
+                if not records:
+                    records = [data]
+
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                props = rec.get("properties", rec) if isinstance(rec.get("properties"), dict) else rec
+                if not isinstance(props, dict):
+                    continue
+                rec_uuid = ""
+                for k, v in props.items():
+                    if str(k).strip().lower() in ("map_uuid", "df_map_uuid", "mapid", "df_mapid", "uuid"):
+                        rec_uuid = str(v or "").strip().lower()
+                        break
+                if rec_uuid not in uuid_to_coords:
+                    continue
+                lon_s, lat_s = uuid_to_coords[rec_uuid]
+                for k in list(props.keys()):
+                    kl = str(k).strip().lower()
+                    if kl in ("x_current", "df_x_current", "longitude", "df_longitude"):
+                        props[k] = lon_s
+                    elif kl in ("y_current", "df_y_current", "latitude", "df_latitude"):
+                        props[k] = lat_s
+                matched_uuids.add(rec_uuid)
+                updated_rows += 1
+
+            if updated_rows > 0:
+                try:
+                    with open(form2_path, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=2)
+                except Exception as e:
+                    return False, 0, len(uuid_to_coords), f"Error writing Form 2 JSON:\n{e}"
+        else:
+            return False, 0, len(uuid_to_coords), "Unsupported Form 2 file format (expected .csv or .json)."
+
+        # Reload any loaded Form 2 layer in QGIS project
+        if updated_rows > 0 and self.project:
+            for lyr in self.project.mapLayers().values():
+                if lyr.name().startswith("Form 2 (") or (hasattr(lyr, "source") and lyr.source() == form2_path):
+                    try:
+                        lyr.dataProvider().forceReload()
+                        lyr.updateFields()
+                        lyr.triggerRepaint()
+                    except Exception:
+                        pass
+            self._cached_f2_index = None
+
+        unmatched_pts = (len(uuid_to_coords) - len(matched_uuids)) + blank_uuid_pts
+        return True, updated_rows, unmatched_pts, (
+            f"Synced {updated_rows:,} matching Form 2 row(s)"
+            + (f" ({unmatched_pts:,} moved point(s) had no CSV match)" if unmatched_pts > 0 else "")
+            + "."
+        )
+
+    def _populate_recenter_page(self) -> None:
+        """Load all active (non-deleted) features from the Building Points GeoJSON into the Recenter table."""
+        if not hasattr(self, "_recenter_table") or not is_valid_qobject(self._recenter_table):
+            return
+
+        main_layer = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+        self._recenter_main_layer = main_layer
+        table = self._recenter_table
+
+        if not main_layer or not main_layer.isValid():
+            table.setRowCount(0)
+            self._lbl_recenter_sub.setText(
+                "No Building Points (.geojson) layer loaded. Select a Building Points file in Configuration first."
+            )
+            return
+
+        flds = main_layer.fields()
+        def _lookup(*cands: str) -> int:
+            for c in cands:
+                idx = flds.lookupField(c)
+                if idx != -1:
+                    return idx
+            return -1
+
+        del_idx = _lookup("is_deleted", "sf_is_deleted")
+        uuid_idx = _lookup("map_uuid", "sf_map_uuid", "mapid", "uuid")
+        ea_idx = _lookup("ea_geocode", "sf_ea_geocode", "geocode")
+        bsn_idx = _lookup("bsn", "sf_bsn")
+        lon_idx = _lookup("longitude", "sf_longitude", "longitud")
+        lat_idx = _lookup("latitude", "sf_latitude", "latitud")
+        rem_idx = _lookup("remarks", "sf_remarks")
+
+        subset = [i for i in (del_idx, uuid_idx, ea_idx, bsn_idx, lon_idx, lat_idx, rem_idx) if i != -1]
+        req = QgsFeatureRequest()
+        req.setFlags(QgsFeatureRequest.NoGeometry)
+        req.setSubsetOfAttributes(subset)
+
+        rows_data = []
+        for feat in main_layer.getFeatures(req):
+            if del_idx != -1:
+                dv = feat.attribute(del_idx)
+                if dv is True or (dv is not None and dv != NULL and str(dv).strip().lower() in ("true", "1", "t", "yes", "deleted")):
+                    continue
+            fid_int = int(feat.id())
+            def _fmt(idx: int) -> str:
+                if idx == -1:
+                    return ""
+                v = feat.attribute(idx)
+                return "" if (v is None or v == NULL) else str(v).strip()
+
+            rows_data.append((
+                fid_int,
+                _fmt(uuid_idx),
+                _fmt(ea_idx),
+                _fmt(bsn_idx),
+                _fmt(lon_idx),
+                _fmt(lat_idx),
+                _fmt(rem_idx),
+            ))
+
+        rows_data.sort(key=lambda x: x[0])
+
+        table.setProperty("is_populating", True)
+        table.setSortingEnabled(False)
+        table.setUpdatesEnabled(False)
+        try:
+            table.setRowCount(len(rows_data))
+            for r, (fid_int, u_s, ea_s, bsn_s, lon_s, lat_s, rem_s) in enumerate(rows_data):
+                state = self._recenter_states.get(fid_int, "Pending")
+
+                st_item = SortableTableWidgetItem(state)
+                st_item.setData(Qt.UserRole, state.lower())
+                st_item.setData(Qt.UserRole + 1, fid_int)
+                st_item.setTextAlignment(Qt.AlignCenter)
+                self._apply_recenter_state_style(st_item, state)
+                table.setItem(r, 0, st_item)
+
+                fid_item = SortableTableWidgetItem(str(fid_int))
+                fid_item.setData(Qt.UserRole, fid_int)
+                fid_item.setTextAlignment(Qt.AlignCenter)
+                table.setItem(r, 1, fid_item)
+
+                u_item = SortableTableWidgetItem(u_s)
+                u_item.setData(Qt.UserRole, u_s.lower())
+                table.setItem(r, 2, u_item)
+
+                ea_item = SortableTableWidgetItem(ea_s)
+                ea_item.setData(Qt.UserRole, ea_s.lower())
+                table.setItem(r, 3, ea_item)
+
+                bsn_item = SortableTableWidgetItem(bsn_s)
+                bsn_item.setData(Qt.UserRole, bsn_s.lower())
+                bsn_item.setTextAlignment(Qt.AlignCenter)
+                table.setItem(r, 4, bsn_item)
+
+                lon_item = SortableTableWidgetItem(lon_s)
+                lon_item.setData(Qt.UserRole, lon_s)
+                table.setItem(r, 5, lon_item)
+
+                lat_item = SortableTableWidgetItem(lat_s)
+                lat_item.setData(Qt.UserRole, lat_s)
+                table.setItem(r, 6, lat_item)
+
+                rem_item = SortableTableWidgetItem(rem_s)
+                rem_item.setData(Qt.UserRole, rem_s.lower())
+                table.setItem(r, 7, rem_item)
+        finally:
+            table.setSortingEnabled(True)
+            table.sortItems(1, Qt.AscendingOrder)
+            table.setUpdatesEnabled(True)
+            table.setProperty("is_populating", False)
+
+        # Compact default column widths
+        table.setColumnWidth(0, 82)
+        table.setColumnWidth(1, 64)
+        table.setColumnWidth(2, 175)
+        table.setColumnWidth(3, 125)
+        table.setColumnWidth(4, 70)
+        table.setColumnWidth(5, 105)
+        table.setColumnWidth(6, 105)
+
+        self._apply_recenter_filter()
+        self._update_recenter_progress_label()
+
+    def _apply_recenter_state_style(self, item: QTableWidgetItem, state: str) -> None:
+        """Apply subtle status color to the Recenter table State cell."""
+        s = str(state or "Pending").strip().lower()
+        if s == "moved":
+            item.setForeground(QColor("#4ADE80" if self.is_dark else "#15803D"))
+            item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        elif s == "reviewed":
+            item.setForeground(QColor("#60A5FA" if self.is_dark else "#1D4ED8"))
+            item.setFont(QFont("Segoe UI", 9))
+        else:
+            item.setForeground(QColor(self._get_theme_colors()["text_secondary"]))
+            item.setFont(QFont("Segoe UI", 9))
+
+    def _mark_recenter_row_state(self, row: int, new_state: str) -> None:
+        """Update session state ('Pending' | 'Reviewed' | 'Moved') for a Recenter table row."""
+        table = getattr(self, "_recenter_table", None)
+        if table is None or not is_valid_qobject(table) or not (0 <= row < table.rowCount()):
+            return
+        st_item = table.item(row, 0)
+        if st_item is None:
+            return
+        fid_val = st_item.data(Qt.UserRole + 1)
+        # Never downgrade 'Moved' back to 'Reviewed'
+        cur_state = st_item.text().strip()
+        if cur_state == "Moved" and new_state == "Reviewed":
+            return
+        if fid_val is not None:
+            self._recenter_states[int(fid_val)] = new_state
+        prev_pop = bool(table.property("is_populating"))
+        table.setProperty("is_populating", True)
+        try:
+            st_item.setText(new_state)
+            st_item.setData(Qt.UserRole, new_state.lower())
+            self._apply_recenter_state_style(st_item, new_state)
+        finally:
+            table.setProperty("is_populating", prev_pop)
+        self._update_recenter_progress_label()
+
+    def _update_recenter_progress_label(self) -> None:
+        """Update the Recenter Points header counter with reviewed & moved counts."""
+        table = getattr(self, "_recenter_table", None)
+        lbl = getattr(self, "_lbl_recenter_sub", None)
+        if table is None or lbl is None or not is_valid_qobject(table) or not is_valid_qobject(lbl):
+            return
+        total = table.rowCount()
+        moved = 0
+        reviewed = 0
+        visible = 0
+        for r in range(total):
+            if not table.isRowHidden(r):
+                visible += 1
+            it = table.item(r, 0)
+            st = it.text().strip().lower() if it else ""
+            if st == "moved":
+                moved += 1
+                reviewed += 1
+            elif st == "reviewed":
+                reviewed += 1
+        vis_part = f" • Showing {visible:,}" if visible != total else ""
+        lbl.setText(
+            f"{reviewed:,} / {total:,} reviewed • {moved:,} moved{vis_part} • "
+            "Shortcuts: Ctrl+Space (Next), Ctrl+Shift+Space (Prev), Ctrl+M (Move Point)"
+        )
+
+    def _apply_recenter_filter(self, *_args) -> None:
+        """Filter Recenter Points rows by text query and session state."""
+        table = getattr(self, "_recenter_table", None)
+        if table is None or not is_valid_qobject(table):
+            return
+        search_txt = self._edit_recenter_filter.text().strip().lower() if hasattr(self, "_edit_recenter_filter") else ""
+        state_mode = self._combo_recenter_state.currentData() if hasattr(self, "_combo_recenter_state") else "all"
+        for r in range(table.rowCount()):
+            st_item = table.item(r, 0)
+            st_val = st_item.text().strip().lower() if st_item else "pending"
+            match_state = (state_mode == "all") or (st_val == state_mode)
+            match_text = True
+            if search_txt:
+                match_text = False
+                for c in range(1, table.columnCount()):
+                    it = table.item(r, c)
+                    if it and search_txt in it.text().lower():
+                        match_text = True
+                        break
+            table.setRowHidden(r, not (match_state and match_text))
+        self._update_recenter_progress_label()
+
+    def _recenter_focus_row(self, row: int) -> None:
+        """Select and focus a Recenter Points row in Map View (or main canvas fallback if hidden)."""
+        table = getattr(self, "_recenter_table", None)
+        ml = getattr(self, "_recenter_main_layer", None)
+        if table is None or not is_valid_qobject(table) or not (0 <= row < table.rowCount()):
+            return
+        if not ml or not ml.isValid():
+            ml = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+            self._recenter_main_layer = ml
+        if not ml or not ml.isValid():
+            return
+
+        st_item = table.item(row, 0)
+        if st_item is None:
+            return
+        fid_val = st_item.data(Qt.UserRole + 1)
+        if fid_val is None:
+            return
+        fid_int = int(fid_val)
+        self._recenter_current_fid = fid_int
+
+        table.selectRow(row)
+        table.scrollToItem(st_item, QAbstractItemView.EnsureVisible)
+
+        feat = ml.getFeature(fid_int)
+        if not feat or not feat.isValid():
+            return
+
+        self._preview_last_row_ctx = (None, table, row)
+        if self._is_builtin_map_view_visible():
+            self._schedule_feature_preview(ml, feat)
+            if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                self.lbl_footer_status.setText(f"Recenter: focused FID #{fid_int} in Map View")
+        elif self.iface:
+            try:
+                canvas = self.iface.mapCanvas()
+                self.iface.setActiveLayer(ml)
+                ml.selectByIds([fid_int])
+                if ml.isSpatial():
+                    self._zoom_main_canvas_to_feature(ml, feat)
+                    canvas.flashFeatureIds(ml, [fid_int])
+                if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                    self.lbl_footer_status.setText(f"Recenter: zoomed to FID #{fid_int} on Map Canvas")
+            except Exception:
+                pass
+
+    def _recenter_step_row(self, delta: int) -> None:
+        """Advance (+1) or step back (-1) to the next/previous visible row in the Recenter table."""
+        if not is_valid_qobject(self) or not hasattr(self, "main_stack") or self.main_stack.currentIndex() != 3:
+            return
+        table = getattr(self, "_recenter_table", None)
+        if table is None or not is_valid_qobject(table) or table.rowCount() == 0:
+            return
+
+        visible_rows = [r for r in range(table.rowCount()) if not table.isRowHidden(r)]
+        if not visible_rows:
+            return
+
+        cur_row = table.currentRow()
+        if cur_row in visible_rows:
+            if delta > 0:
+                self._mark_recenter_row_state(cur_row, "Reviewed")
+            pos = visible_rows.index(cur_row)
+            next_pos = max(0, min(len(visible_rows) - 1, pos + delta))
+            target_row = visible_rows[next_pos]
+        else:
+            target_row = visible_rows[0] if delta >= 0 else visible_rows[-1]
+
+        self._recenter_focus_row(target_row)
+
+    def _on_shortcut_toggle_move_point(self) -> None:
+        """Keyboard shortcut (Ctrl+M): toggle Move Point mode in the built-in Map View."""
+        if not is_valid_qobject(self):
+            return
+        btn = getattr(self, "_btn_preview_move_point", None)
+        if btn is None or not is_valid_qobject(btn):
+            return
+        if hasattr(self, "_preview_panel") and not self._preview_panel.isVisible():
+            self._toggle_feature_preview(force_visible=True)
+        btn.setChecked(not btn.isChecked())
 
     # -----------------------------------------------------------------------
     # Collapsible Live Features Preview Side Panel (All Tabs + Restore Deleted)
     # -----------------------------------------------------------------------
+    def _create_feature_preview_panel(self) -> QWidget:
+        """
+        Create the collapsible right-hand Features Preview card with live QGIS project layers
+        (including basemap/satellite imagery), Selected/Nearby legend, Labels dropdown, and footer.
+        """
+        colors = self._get_theme_colors()
+        panel = QFrame()
+        panel.setObjectName("featurePreviewPanel")
+        panel.setMinimumWidth(290)
+        panel.setStyleSheet(f"""
+            QFrame#featurePreviewPanel {{
+                background-color: {colors['surface_bg']};
+                border: 1px solid {colors['border']};
+                border-radius: 6px;
+            }}
+        """)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
 
+        # Header Row: Title + Responsive Tool Buttons (icon-only when narrow, icon+text when wide)
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(5)
+        lbl_hdr = QLabel("Map View")
+        lbl_hdr.setStyleSheet(f"font-weight: bold; font-size: 12px; color: {colors['title']}; border: none;")
+        hdr_row.addWidget(lbl_hdr)
+        hdr_row.addStretch(1)
+
+        preview_tool_btn_qss = f"""
+            QToolButton {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 5px;
+                padding: 3px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QToolButton[compact="true"] {{
+                padding: 3px;
+                min-width: 28px;
+            }}
+            QToolButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+                border-color: {colors['border_focus']};
+            }}
+            QToolButton:checked {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                border-color: {colors['accent_light_border']};
+            }}
+            QToolButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """
+
+        self._btn_preview_move_point = QToolButton()
+        self._btn_preview_move_point.setText("Move Point")
+        self._btn_preview_move_point.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self._btn_preview_move_point.setCheckable(True)
+        self._btn_preview_move_point.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_move_point.setFixedHeight(28)
+        move_ic = QgsApplication.getThemeIcon("mActionMoveVertex.svg")
+        if move_ic.isNull():
+            move_ic = QgsApplication.getThemeIcon("mActionCapturePoint.svg")
+        if not move_ic.isNull():
+            self._btn_preview_move_point.setIcon(move_ic)
+            self._btn_preview_move_point.setIconSize(QSize(15, 15))
+        self._btn_preview_move_point.setToolTip(
+            "Move Point (Ctrl+M): Left-click to move the selected point; "
+            "Right-click another point to switch selection; Esc to exit."
+        )
+        self._btn_preview_move_point.setStyleSheet(preview_tool_btn_qss)
+        self._btn_preview_move_point.toggled.connect(self._on_preview_move_point_toggled)
+        hdr_row.addWidget(self._btn_preview_move_point)
+
+        self._btn_preview_undo_move = QToolButton()
+        self._btn_preview_undo_move.setText("Undo")
+        self._btn_preview_undo_move.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self._btn_preview_undo_move.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_undo_move.setFixedHeight(28)
+        self._btn_preview_undo_move.setEnabled(False)
+        undo_ic = QgsApplication.getThemeIcon("mActionUndo.svg")
+        if not undo_ic.isNull():
+            self._btn_preview_undo_move.setIcon(undo_ic)
+            self._btn_preview_undo_move.setIconSize(QSize(15, 15))
+        self._btn_preview_undo_move.setToolTip("Undo last point move (Ctrl+Z)")
+        self._btn_preview_undo_move.setStyleSheet(preview_tool_btn_qss)
+        self._btn_preview_undo_move.clicked.connect(self._on_preview_undo_move)
+        hdr_row.addWidget(self._btn_preview_undo_move)
+
+        self._btn_preview_reset_zoom = QToolButton()
+        self._btn_preview_reset_zoom.setText("Reset Zoom")
+        self._btn_preview_reset_zoom.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self._btn_preview_reset_zoom.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_reset_zoom.setFixedHeight(28)
+        rz_ic = QgsApplication.getThemeIcon("mActionZoomToSelected.svg")
+        if rz_ic.isNull():
+            rz_ic = QgsApplication.getThemeIcon("mActionZoomIn.svg")
+        if not rz_ic.isNull():
+            self._btn_preview_reset_zoom.setIcon(rz_ic)
+            self._btn_preview_reset_zoom.setIconSize(QSize(15, 15))
+        self._btn_preview_reset_zoom.setToolTip(
+            "Reset Zoom — return to the default ~45 m close-up around the selected point"
+        )
+        self._btn_preview_reset_zoom.setStyleSheet(preview_tool_btn_qss)
+        self._btn_preview_reset_zoom.clicked.connect(self._reset_preview_zoom)
+        hdr_row.addWidget(self._btn_preview_reset_zoom)
+
+        # Compact Split Button for 1-click Auto-Style & Full Package Style Loader
+        self._btn_preview_styles = QToolButton()
+        self._btn_preview_styles.setText("Styles")
+        self._btn_preview_styles.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self._btn_preview_styles.setPopupMode(QToolButton.MenuButtonPopup)
+        self._btn_preview_styles.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_styles.setFixedHeight(28)
+        st_ic = QgsApplication.getThemeIcon("symbology.svg")
+        if st_ic.isNull():
+            st_ic = QgsApplication.getThemeIcon("mActionStyleManager.svg")
+        if not st_ic.isNull():
+            self._btn_preview_styles.setIcon(st_ic)
+            self._btn_preview_styles.setIconSize(QSize(15, 15))
+        self._btn_preview_styles.setToolTip(
+            "Styles — Click to auto-style all loaded layers with official QML styles (Ctrl+Shift+L).\n"
+            "Click the arrow to open the Full Style Loader."
+        )
+        self._btn_preview_styles.setStyleSheet(f"""
+            QToolButton {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 5px;
+                padding: 3px 18px 3px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QToolButton[compact="true"] {{
+                padding: 3px 16px 3px 6px;
+                min-width: 24px;
+            }}
+            QToolButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+                border-color: {colors['border_focus']};
+            }}
+            QToolButton::menu-button {{
+                border-left: 1px solid {colors['border']};
+                width: 15px;
+                border-top-right-radius: 5px;
+                border-bottom-right-radius: 5px;
+            }}
+        """)
+        styles_menu = QMenu(self._btn_preview_styles)
+        act_auto = styles_menu.addAction("Auto-Style All Layers (Ctrl+Shift+L)")
+        act_auto.triggered.connect(lambda: self._quick_auto_style_layers(reorder=False))
+        styles_menu.addSeparator()
+        act_full = styles_menu.addAction("Open Full Style Loader...")
+        act_full.triggered.connect(self._open_package_style_loader)
+        self._btn_preview_styles.setMenu(styles_menu)
+        self._btn_preview_styles.clicked.connect(lambda: self._quick_auto_style_layers(reorder=False))
+        hdr_row.addWidget(self._btn_preview_styles)
+
+        self._btn_preview_close = QToolButton()
+        self._btn_preview_close.setText("Close")
+        self._btn_preview_close.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self._btn_preview_close.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_close.setFixedHeight(28)
+        close_ic = QgsApplication.getThemeIcon("mIconClose.svg")
+        if close_ic.isNull():
+            close_ic = self.style().standardIcon(QStyle.SP_TitleBarCloseButton)
+        if not close_ic.isNull():
+            self._btn_preview_close.setIcon(close_ic)
+            self._btn_preview_close.setIconSize(QSize(14, 14))
+        self._btn_preview_close.setToolTip("Close Map View panel")
+        self._btn_preview_close.setStyleSheet(preview_tool_btn_qss)
+        self._btn_preview_close.clicked.connect(lambda: self._toggle_feature_preview(force_visible=False))
+        hdr_row.addWidget(self._btn_preview_close)
+        layout.addLayout(hdr_row)
+
+        self._preview_header_buttons = [
+            self._btn_preview_move_point,
+            self._btn_preview_undo_move,
+            self._btn_preview_reset_zoom,
+            self._btn_preview_styles,
+            self._btn_preview_close,
+        ]
+        self._preview_header_compact_mode: Optional[bool] = None
+        panel.installEventFilter(self)
+        QTimer.singleShot(0, self._update_preview_header_responsive_mode)
+
+        # Legend Row: Selected + Nearby
+        legend_row = QHBoxLayout()
+        legend_row.setSpacing(12)
+        lbl_leg = QLabel(
+            "<span style='color:#10B981; font-size:13px;'>&#9679;</span> "
+            f"<span style='color:{colors['text_secondary']}; font-size:11px;'>Selected</span>"
+            "&nbsp;&nbsp;&nbsp;"
+            "<span style='color:#94A3B8; font-size:13px;'>&#9679;</span> "
+            f"<span style='color:{colors['text_secondary']}; font-size:11px;'>Nearby (50m)</span>"
+        )
+        lbl_leg.setStyleSheet("border: none;")
+        legend_row.addWidget(lbl_leg)
+        legend_row.addStretch(1)
+        layout.addLayout(legend_row)
+
+        # Inspect Layer Selector Row (controls which layer snaps & shows details in the bubble)
+        layer_row = QHBoxLayout()
+        layer_row.setSpacing(6)
+        lbl_lyr = QLabel("Inspect Layer")
+        lbl_lyr.setStyleSheet(f"font-size: 11px; color: {colors['text_secondary']}; border: none;")
+        layer_row.addWidget(lbl_lyr)
+
+        self._combo_preview_layer = QComboBox()
+        self._combo_preview_layer.setToolTip("Choose which vector layer to snap to and inspect in the hover bubble")
+        self._combo_preview_layer.addItem("Auto (Active / Building Points)", "")
+        self._combo_preview_layer.currentIndexChanged.connect(lambda _: self._hide_preview_snap_bubble())
+        layer_row.addWidget(self._combo_preview_layer, stretch=1)
+        layout.addLayout(layer_row)
+
+        # Embedded Native QgsMapCanvas
+        self._preview_canvas = None
+        self._preview_pan_tool = None
+        self._preview_move_tool = None
+        self._preview_rb_selected = None
+        self._preview_rb_ring = None
+        self._preview_rb_nearby = None
+        self._preview_rb_snap = None
+        self._preview_bubble = None
+        self._preview_bubble_lbl = None
+        self._preview_last_snap_key = None
+        self._preview_hover_pt = None
+        self._preview_last_target = None  # Tuple (source_layer, QgsFeature)
+        self._preview_last_row_ctx = None  # Tuple (error_layer, table, row)
+        self._preview_has_focused_feature = False
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(60)
+        self._preview_timer.timeout.connect(self._update_feature_preview)
+
+        self._preview_hover_timer = QTimer(self)
+        self._preview_hover_timer.setSingleShot(True)
+        self._preview_hover_timer.setInterval(30)
+        self._preview_hover_timer.timeout.connect(self._process_preview_hover_snap)
+
+        if QgsMapCanvas is not None:
+            canvas = QgsMapCanvas(panel)
+            canvas.setCanvasColor(QColor("#1E1E1E" if self.is_dark else "#FFFFFF"))
+            canvas.enableAntiAliasing(True)
+            canvas.setRenderFlag(False)
+            canvas.setMinimumHeight(240)
+            canvas.setStyleSheet(f"border: 1px solid {colors['border']}; border-radius: 4px;")
+            if QgsMapToolPan is not None:
+                self._preview_pan_tool = QgsMapToolPan(canvas)
+                canvas.setMapTool(self._preview_pan_tool)
+            if QgsMapToolEmitPoint is not None:
+                self._preview_move_tool = QgsMapToolEmitPoint(canvas)
+                self._preview_move_tool.canvasClicked.connect(self._on_preview_move_point_clicked)
+            self._syncing_preview_extent = False
+
+            def _on_preview_xy_moved(map_pt):
+                if not self._preview_panel.isVisible():
+                    return
+                self._preview_hover_pt = map_pt
+                self._preview_hover_timer.start()
+
+            canvas.xyCoordinates.connect(_on_preview_xy_moved)
+            self._preview_pan_press_pos = None
+            canvas.installEventFilter(self)
+            if canvas.viewport() is not None:
+                canvas.viewport().installEventFilter(self)
+            self._preview_canvas = canvas
+            layout.addWidget(canvas, stretch=1)
+
+            # Floating Cloud / Bubble Callout for snapped point attributes
+            bubble = QFrame(self, Qt.ToolTip | Qt.FramelessWindowHint)
+            bubble.setObjectName("previewPointBubble")
+            bubble.setAttribute(Qt.WA_ShowWithoutActivating, True)
+            bubble.setStyleSheet(f"""
+                QFrame#previewPointBubble {{
+                    background-color: {colors['surface_elevated']};
+                    border: 1px solid {colors['border_focus']};
+                    border-radius: 10px;
+                }}
+            """)
+            b_layout = QVBoxLayout(bubble)
+            b_layout.setContentsMargins(10, 8, 10, 8)
+            b_lbl = QLabel(bubble)
+            b_lbl.setTextFormat(Qt.RichText)
+            b_lbl.setWordWrap(False)
+            b_lbl.setStyleSheet(f"border: none; color: {colors['text_primary']}; font-size: 11px;")
+            b_layout.addWidget(b_lbl)
+            bubble.hide()
+            self._preview_bubble = bubble
+            self._preview_bubble_lbl = b_lbl
+
+            if QgsRubberBand is not None:
+                # Outer ring around selected point
+                rb_ring = QgsRubberBand(canvas, QgsWkbTypes.PointGeometry)
+                rb_ring.setColor(QColor(16, 185, 129, 210))
+                rb_ring.setFillColor(QColor(16, 185, 129, 55))
+                rb_ring.setIcon(QgsRubberBand.ICON_CIRCLE)
+                rb_ring.setIconSize(22)
+                rb_ring.setWidth(2)
+                self._preview_rb_ring = rb_ring
+
+                # Core selected point marker
+                rb_sel = QgsRubberBand(canvas, QgsWkbTypes.PointGeometry)
+                rb_sel.setColor(QColor("#065F46"))
+                rb_sel.setFillColor(QColor("#10B981"))
+                rb_sel.setIcon(QgsRubberBand.ICON_CIRCLE)
+                rb_sel.setIconSize(10)
+                rb_sel.setWidth(2)
+                self._preview_rb_selected = rb_sel
+
+                # Nearby points within 50m
+                rb_near = QgsRubberBand(canvas, QgsWkbTypes.PointGeometry)
+                rb_near.setColor(QColor("#64748B"))
+                rb_near.setFillColor(QColor(148, 163, 184, 150))
+                rb_near.setIcon(QgsRubberBand.ICON_CIRCLE)
+                rb_near.setIconSize(7)
+                rb_near.setWidth(1)
+                self._preview_rb_nearby = rb_near
+
+                # Magnetic 12px hover snap ring
+                rb_snap = QgsRubberBand(canvas, QgsWkbTypes.PointGeometry)
+                rb_snap.setColor(QColor("#F59E0B"))
+                rb_snap.setFillColor(QColor(245, 158, 11, 60))
+                rb_snap.setIcon(QgsRubberBand.ICON_CIRCLE)
+                rb_snap.setIconSize(18)
+                rb_snap.setWidth(2)
+                self._preview_rb_snap = rb_snap
+        else:
+            fallback_lbl = QLabel("Map canvas preview is unavailable in headless mode.")
+            fallback_lbl.setAlignment(Qt.AlignCenter)
+            layout.addWidget(fallback_lbl, stretch=1)
+
+        # Footer Info Row
+        self._lbl_preview_footer = QLabel("Click any row to preview its location.")
+        self._lbl_preview_footer.setWordWrap(True)
+        self._lbl_preview_footer.setStyleSheet(f"font-size: 11px; color: {colors['text_secondary']}; border: none;")
+        layout.addWidget(self._lbl_preview_footer)
+
+        return panel
+
+    def _toggle_feature_preview(self, force_visible: Optional[bool] = None) -> None:
+        """Show or hide the collapsible Features Preview panel (zero rendering cost when hidden)."""
+        if not is_valid_qobject(self) or not hasattr(self, "_preview_panel"):
+            return
+        new_vis = (not self._preview_panel.isVisible()) if force_visible is None else bool(force_visible)
+        self._preview_panel.setVisible(new_vis)
+        if hasattr(self, "btn_feature_preview") and is_valid_qobject(self.btn_feature_preview):
+            self.btn_feature_preview.setChecked(new_vis)
+        if self._preview_canvas is not None and is_valid_qobject(self._preview_canvas):
+            self._preview_canvas.setRenderFlag(new_vis)
+            if not new_vis and getattr(self, "_btn_preview_move_point", None) is not None and is_valid_qobject(self._btn_preview_move_point):
+                if self._btn_preview_move_point.isChecked():
+                    self._btn_preview_move_point.setChecked(False)
+        if not new_vis:
+            self._hide_preview_snap_bubble()
+            self._preview_has_focused_feature = False
+        if new_vis:
+            self._refresh_preview_layer_combo()
+            if hasattr(self, "_main_splitter"):
+                total_w = max(self._main_splitter.width(), 900)
+                self._main_splitter.setSizes([int(total_w * 0.65), int(total_w * 0.35)])
+            if self._preview_last_target is not None:
+                self._update_feature_preview(force_reset_zoom=True)
+            else:
+                self._load_initial_preview_canvas()
+
+    def _import_package_style_loader(self):
+        """Safely import package_style_loader module regardless of plugin package context."""
+        try:
+            from ...gmd_scripts import package_style_loader as psl
+            return psl
+        except (ImportError, ValueError):
+            pass
+        try:
+            from gmd_scripts import package_style_loader as psl
+            return psl
+        except ImportError:
+            pass
+        try:
+            import importlib.util
+            plugin_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            psl_path = os.path.join(plugin_root, "gmd_scripts", "package_style_loader.py")
+            if os.path.exists(psl_path):
+                spec = importlib.util.spec_from_file_location("package_style_loader", psl_path)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+        except Exception:
+            pass
+        return None
+
+    def _quick_auto_style_layers(self, reorder: bool = False) -> None:
+        """
+        1-click auto-style all loaded vector layers in the QGIS project using
+        package_style_loader's role detection and official QML styles, then refresh Map View.
+        """
+        psl = self._import_package_style_loader()
+        if psl is None:
+            if hasattr(self, "lbl_footer_status") and self.lbl_footer_status:
+                self.lbl_footer_status.setText("Could not load Package Style Loader module.")
+            return
+
+        proj = self.project if self.project else QgsProject.instance()
+        if not proj:
+            return
+
+        applied_names: List[str] = []
+        styled_layers: List[QgsMapLayer] = []
+        for lyr in proj.mapLayers().values():
+            if not isinstance(lyr, QgsVectorLayer) or not lyr.isValid() or not lyr.isSpatial():
+                continue
+            # Skip temporary validation output layers
+            if getattr(lyr, "providerType", lambda: "")() == "memory" and lyr.name().startswith("mv_2027_"):
+                continue
+            _role, suggested_qml = psl.detect_layer_role(lyr.name())
+            if suggested_qml and suggested_qml != "(None)":
+                if psl.apply_qml_to_layer(lyr, suggested_qml):
+                    applied_names.append(lyr.name())
+                    styled_layers.append(lyr)
+
+        # Optional layer-tree reordering (Building Points on top -> Boundaries below)
+        if reorder and styled_layers:
+            try:
+                from qgis.core import QgsLayerTreeGroup, QgsLayerTreeLayer
+                root = proj.layerTreeRoot()
+                parent_groups: Dict[str, Any] = {}
+                for lyr in styled_layers:
+                    node = root.findLayer(lyr.id())
+                    if node is not None:
+                        parent = node.parent()
+                        if isinstance(parent, QgsLayerTreeGroup):
+                            parent_groups[parent.name() or "__root__"] = parent
+                if not parent_groups:
+                    parent_groups["__root__"] = root
+                for grp in parent_groups.values():
+                    children = []
+                    for ch in grp.children():
+                        if isinstance(ch, QgsLayerTreeLayer) and ch.layer() is not None:
+                            l_obj = ch.layer()
+                            children.append((ch, psl.get_layer_tree_priority(l_obj.name()), l_obj.name().lower()))
+                    if len(children) > 1:
+                        children.sort(key=lambda x: (x[1], x[2]))
+                        for idx, (ch_node, _, _) in enumerate(children):
+                            cloned = ch_node.clone()
+                            grp.insertChildNode(idx, cloned)
+                            grp.removeChildNode(ch_node)
+            except Exception:
+                pass
+
+        # Refresh both Map View and main QGIS canvas
+        if self._preview_canvas is not None and is_valid_qobject(self._preview_canvas):
+            if reorder and self.iface and self.iface.mapCanvas():
+                try:
+                    self._preview_canvas.setLayers([l for l in self.iface.mapCanvas().layers() if l and l.isValid()])
+                except Exception:
+                    pass
+            self._preview_canvas.refresh()
+        if self.iface and self.iface.mapCanvas():
+            self.iface.mapCanvas().refresh()
+
+        cnt = len(applied_names)
+        if cnt > 0:
+            msg = f"Styled {cnt} layer(s)" + (" & reordered" if reorder else "")
+        else:
+            msg = "No matching layers found to auto-style."
+
+        if hasattr(self, "_lbl_preview_footer") and is_valid_qobject(self._lbl_preview_footer):
+            self._lbl_preview_footer.setText(msg)
+        if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+            self.lbl_footer_status.setText(msg)
+
+    def _open_package_style_loader(self) -> None:
+        """Launch the full Package Style Loader dialog for custom/manual QML overrides."""
+        psl = self._import_package_style_loader()
+        if psl is None:
+            QMessageBox.warning(self, "Style Loader", "Could not load package_style_loader.py.")
+            return
+        try:
+            self._psl_dialog = psl.show_package_style_loader_dialog(self.iface)
+        except Exception as exc:
+            QMessageBox.warning(self, "Style Loader", f"Failed to open Style Loader:\n{exc}")
+
+    def _load_initial_preview_canvas(self) -> None:
+        """Initialize the embedded Map View with current QGIS project layers and extent before any row is clicked."""
+        if not is_valid_qobject(self) or not hasattr(self, "_preview_panel") or not self._preview_panel.isVisible():
+            return
+        if self._preview_canvas is None or not is_valid_qobject(self._preview_canvas):
+            return
+
+        proj = self.project if self.project else QgsProject.instance()
+        live_layers: List[QgsMapLayer] = []
+        init_ext: Optional[QgsRectangle] = None
+        dest_crs = None
+
+        if self.iface and self.iface.mapCanvas():
+            main_c = self.iface.mapCanvas()
+            live_layers = [l for l in main_c.layers() if l and l.isValid()]
+            dest_crs = main_c.mapSettings().destinationCrs()
+            ext_cand = main_c.extent()
+            if ext_cand and not ext_cand.isEmpty():
+                init_ext = QgsRectangle(ext_cand)
+        else:
+            root = proj.layerTreeRoot() if proj else None
+            if root:
+                live_layers = [l for l in root.checkedLayers() if l and l.isValid()]
+            dest_crs = proj.crs() if (proj and proj.crs().isValid()) else None
+
+        if not dest_crs or not dest_crs.isValid():
+            dest_crs = QgsCoordinateReferenceSystem("EPSG:3857")
+
+        if init_ext is None or init_ext.isEmpty():
+            main_lyr = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+            if main_lyr and main_lyr.isValid() and not main_lyr.extent().isEmpty():
+                init_ext = QgsRectangle(main_lyr.extent())
+                if main_lyr not in live_layers:
+                    live_layers = [main_lyr] + live_layers
+
+        if not live_layers:
+            return
+
+        self._syncing_preview_extent = True
+        try:
+            self._preview_canvas.setDestinationCrs(dest_crs)
+            self._preview_canvas.setLayers(live_layers)
+            if init_ext is not None and not init_ext.isEmpty():
+                self._preview_canvas.setExtent(init_ext)
+            self._preview_canvas.setRenderFlag(True)
+            self._preview_canvas.refresh()
+        finally:
+            self._syncing_preview_extent = False
+
+    def _reset_preview_zoom(self) -> None:
+        """Snap Map View back to the default ~45 m close-up around the focused point (or initial extent)."""
+        if not is_valid_qobject(self):
+            return
+        if self._preview_last_target is not None:
+            self._update_feature_preview(force_reset_zoom=True)
+        else:
+            self._load_initial_preview_canvas()
+
+    def _refresh_preview_layer_combo(self) -> None:
+        """Populate the Map View 'Inspect Layer' dropdown with available spatial vector layers."""
+        if not hasattr(self, "_combo_preview_layer") or not is_valid_qobject(self._combo_preview_layer):
+            return
+        combo = self._combo_preview_layer
+        prev_id = str(combo.currentData() or "")
+        proj = self.project if self.project else QgsProject.instance()
+
+        vec_layers: List[QgsVectorLayer] = []
+        seen_ids = set()
+        if self.iface and self.iface.mapCanvas():
+            for lyr in self.iface.mapCanvas().layers():
+                if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.isSpatial() and lyr.id() not in seen_ids:
+                    vec_layers.append(lyr)
+                    seen_ids.add(lyr.id())
+        if proj:
+            for lyr in proj.mapLayers().values():
+                if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.isSpatial() and lyr.id() not in seen_ids:
+                    vec_layers.append(lyr)
+                    seen_ids.add(lyr.id())
+
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("Auto (Active / Building Points)", "")
+            for lyr in vec_layers:
+                combo.addItem(lyr.name(), lyr.id())
+            if prev_id:
+                idx = combo.findData(prev_id)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+        finally:
+            combo.blockSignals(False)
+
+    def _resolve_preview_inspect_layer(self) -> Optional[QgsVectorLayer]:
+        """Return the vector layer chosen in the 'Inspect Layer' dropdown (or Auto active/main layer)."""
+        proj = self.project if self.project else QgsProject.instance()
+        if hasattr(self, "_combo_preview_layer") and is_valid_qobject(self._combo_preview_layer):
+            chosen_id = str(self._combo_preview_layer.currentData() or "").strip()
+            if chosen_id and proj:
+                lyr = proj.mapLayer(chosen_id)
+                if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.isSpatial():
+                    return lyr
+        if self._preview_last_target and self._preview_last_target[0] and self._preview_last_target[0].isValid():
+            return self._preview_last_target[0]
+        if hasattr(self, "_get_or_load_main_building_layer"):
+            return self._get_or_load_main_building_layer()
+        return None
+
+    def _schedule_feature_preview(self, source_layer: Optional[QgsVectorLayer], feat: Optional[QgsFeature]) -> None:
+        """Record the selected feature and schedule a debounced preview refresh if the panel is open."""
+        if not is_valid_qobject(self):
+            return
+        if source_layer is not None and feat is not None and feat.isValid():
+            self._preview_last_target = (source_layer, QgsFeature(feat))
+        if hasattr(self, "_preview_panel") and self._preview_panel.isVisible():
+            if hasattr(self, "_preview_timer"):
+                self._preview_timer.start()
+
+    def _update_feature_preview(self, force_reset_zoom: bool = False) -> None:
+        """Render the live QGIS project layers (including basemap/satellite) with Smart Pan & Preserve Zoom."""
+        if not is_valid_qobject(self) or not hasattr(self, "_preview_panel") or not self._preview_panel.isVisible():
+            return
+        if self._preview_canvas is None or not is_valid_qobject(self._preview_canvas):
+            return
+        if not self._preview_last_target:
+            return
+
+        self._refresh_preview_layer_combo()
+        source_layer, feat = self._preview_last_target
+        if not source_layer or not source_layer.isValid() or not feat or not feat.isValid():
+            return
+
+        geom = feat.geometry()
+        if not geom or geom.isEmpty():
+            if self._preview_rb_selected:
+                self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
+            if self._preview_rb_ring:
+                self._preview_rb_ring.reset(QgsWkbTypes.PointGeometry)
+            if self._preview_rb_nearby:
+                self._preview_rb_nearby.reset(QgsWkbTypes.PointGeometry)
+            self._lbl_preview_footer.setText(f"FID #{feat.id()} has no geometry to preview.")
+            return
+
+        proj = self.project if self.project else QgsProject.instance()
+        # Collect live visible project layers (including satellite/basemap tiles)
+        live_layers: List[QgsMapLayer] = []
+        if self.iface and self.iface.mapCanvas():
+            live_layers = [l for l in self.iface.mapCanvas().layers() if l and l.isValid()]
+            dest_crs = self.iface.mapCanvas().mapSettings().destinationCrs()
+        else:
+            root = proj.layerTreeRoot() if proj else None
+            if root:
+                live_layers = [l for l in root.checkedLayers() if l and l.isValid()]
+            dest_crs = proj.crs() if (proj and proj.crs().isValid()) else source_layer.crs()
+
+        if not dest_crs or not dest_crs.isValid():
+            dest_crs = QgsCoordinateReferenceSystem("EPSG:3857")
+        if source_layer not in live_layers:
+            live_layers = [source_layer] + live_layers
+
+        src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+        g_disp = QgsGeometry(geom)
+        if src_crs != dest_crs:
+            try:
+                xform = QgsCoordinateTransform(src_crs, dest_crs, proj.transformContext() if proj else QgsProject.instance().transformContext())
+                g_disp.transform(xform)
+            except Exception:
+                pass
+
+        layers_for_canvas = list(live_layers)
+
+        # Compute nearby features within ~50m using fast spatial bounding-box filter
+        nearby_count = 0
+        if self._preview_rb_nearby is not None:
+            self._preview_rb_nearby.reset(QgsWkbTypes.PointGeometry)
+            try:
+                is_src_geo = src_crs.isGeographic()
+                near_buf = 0.0005 if is_src_geo else 50.0
+                bb = geom.boundingBox()
+                search_rect = QgsRectangle(
+                    bb.xMinimum() - near_buf,
+                    bb.yMinimum() - near_buf,
+                    bb.xMaximum() + near_buf,
+                    bb.yMaximum() + near_buf,
+                )
+                req = QgsFeatureRequest().setFilterRect(search_rect).setSubsetOfAttributes([])
+                xform_n = (
+                    QgsCoordinateTransform(src_crs, dest_crs, proj.transformContext() if proj else QgsProject.instance().transformContext())
+                    if src_crs != dest_crs
+                    else None
+                )
+                for nf in source_layer.getFeatures(req):
+                    if nf.id() == feat.id():
+                        continue
+                    ng = nf.geometry()
+                    if ng and not ng.isEmpty():
+                        ng_c = QgsGeometry(ng)
+                        if xform_n is not None:
+                            ng_c.transform(xform_n)
+                        self._preview_rb_nearby.addGeometry(ng_c, None)
+                        nearby_count += 1
+            except Exception:
+                pass
+
+        # Update Selected rubber bands
+        if self._preview_rb_ring is not None:
+            self._preview_rb_ring.reset(QgsWkbTypes.PointGeometry)
+            self._preview_rb_ring.setToGeometry(g_disp, None)
+        if self._preview_rb_selected is not None:
+            self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
+            self._preview_rb_selected.setToGeometry(g_disp, None)
+
+        # Configure canvas CRS, layers, and Smart Pan / Preserve Zoom extent
+        self._syncing_preview_extent = True
+        try:
+            cur_crs = self._preview_canvas.mapSettings().destinationCrs()
+            crs_changed = (not cur_crs or not cur_crs.isValid() or cur_crs != dest_crs)
+            if crs_changed:
+                self._preview_canvas.setDestinationCrs(dest_crs)
+
+            cur_layer_ids = [l.id() for l in self._preview_canvas.layers() if l and l.isValid()]
+            new_layer_ids = [l.id() for l in layers_for_canvas if l and l.isValid()]
+            layers_changed = (cur_layer_ids != new_layer_ids)
+            if layers_changed:
+                self._preview_canvas.setLayers(layers_for_canvas)
+
+            disp_bb = g_disp.boundingBox()
+            pt_disp = disp_bb.center()
+            current_ext = self._preview_canvas.extent()
+            has_valid_ext = bool(current_ext and not current_ext.isEmpty() and current_ext.width() > 0 and current_ext.height() > 0)
+
+            needs_refresh = crs_changed or layers_changed
+
+            if force_reset_zoom or (not self._preview_has_focused_feature) or (not has_valid_ext):
+                # First focus (or explicit Reset Zoom): zoom to default ~45m building view
+                pad = 0.00045 if dest_crs.isGeographic() else 45.0
+                if disp_bb.width() < pad * 2 or disp_bb.height() < pad * 2:
+                    cx, cy = pt_disp.x(), pt_disp.y()
+                    zoom_rect = QgsRectangle(cx - pad, cy - pad, cx + pad, cy + pad)
+                else:
+                    zoom_rect = disp_bb.buffered(max(disp_bb.width(), disp_bb.height()) * 0.25)
+                self._preview_canvas.setExtent(zoom_rect)
+                self._preview_has_focused_feature = True
+                needs_refresh = True
+            else:
+                # Smart Pan (Preserve Zoom): only re-center if point falls outside the inner 70% box
+                margin_x = current_ext.width() * 0.15
+                margin_y = current_ext.height() * 0.15
+                inner_rect = QgsRectangle(
+                    current_ext.xMinimum() + margin_x,
+                    current_ext.yMinimum() + margin_y,
+                    current_ext.xMaximum() - margin_x,
+                    current_ext.yMaximum() - margin_y,
+                )
+                if not inner_rect.contains(pt_disp):
+                    self._preview_canvas.setCenter(pt_disp)
+                    needs_refresh = True
+
+            self._preview_canvas.setRenderFlag(True)
+            if needs_refresh:
+                self._preview_canvas.refresh()
+        finally:
+            self._syncing_preview_extent = False
+
+        # Update footer coordinates & nearby count
+        coord_txt = ""
+        try:
+            wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+            g_wgs = QgsGeometry(geom)
+            if src_crs != wgs84:
+                g_wgs.transform(QgsCoordinateTransform(src_crs, wgs84, proj.transformContext() if proj else QgsProject.instance().transformContext()))
+            pt_w = g_wgs.centroid().asPoint() if g_wgs.type() != QgsWkbTypes.PointGeometry else g_wgs.asPoint()
+            coord_txt = f" • ({pt_w.x():.6f}, {pt_w.y():.6f})"
+        except Exception:
+            pass
+
+        self._lbl_preview_footer.setText(
+            f"FID #{feat.id()}{coord_txt} • {nearby_count} nearby feature(s) within 50m."
+        )
+
+    def _is_builtin_map_view_visible(self) -> bool:
+        """Return True when the embedded Map View panel and its QgsMapCanvas are active and visible."""
+        panel = getattr(self, "_preview_panel", None)
+        canvas = getattr(self, "_preview_canvas", None)
+        return bool(
+            panel is not None
+            and canvas is not None
+            and is_valid_qobject(panel)
+            and is_valid_qobject(canvas)
+            and panel.isVisible()
+        )
+
+    def _on_preview_move_point_toggled(self, checked: bool) -> None:
+        """Switch the built-in Map View between Move Point click tool and Pan tool."""
+        canvas = getattr(self, "_preview_canvas", None)
+        if canvas is None or not is_valid_qobject(canvas):
+            return
+        if checked:
+            if self._preview_move_tool is not None:
+                self._hide_preview_snap_bubble()
+                canvas.setMapTool(self._preview_move_tool)
+                canvas.setCursor(Qt.CrossCursor)
+                if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                    self.lbl_footer_status.setText(
+                        "Move Point active — Left-click to move selected point, Right-click another point to switch, Esc to exit."
+                    )
+        else:
+            if self._preview_pan_tool is not None:
+                canvas.setMapTool(self._preview_pan_tool)
+            canvas.unsetCursor()
+            if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                self.lbl_footer_status.setText("Move Point deactivated — returned to Pan mode.")
+
+    def _on_preview_move_point_clicked(self, map_pt: Any, button: Any) -> None:
+        """Move the currently focused feature on Left-click, or switch target on Right-click."""
+        if not is_valid_qobject(self):
+            return
+        btn_move = getattr(self, "_btn_preview_move_point", None)
+        if btn_move is None or not is_valid_qobject(btn_move) or not btn_move.isChecked():
+            return
+        if button == Qt.RightButton:
+            self._pick_preview_feature_at(map_pt)
+            return
+        if button != Qt.LeftButton:
+            return
+        if not self._preview_last_target:
+            if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                self.lbl_footer_status.setText("Select a single row in the table first, then click on the Map View.")
+            return
+
+        source_layer, feat = self._preview_last_target
+        if not source_layer or not source_layer.isValid() or not feat or not feat.isValid():
+            return
+
+        canvas = getattr(self, "_preview_canvas", None)
+        if canvas is None or not is_valid_qobject(canvas):
+            return
+
+        proj = self.project if self.project else QgsProject.instance()
+        xform_ctx = proj.transformContext() if proj else QgsProject.instance().transformContext()
+        dest_crs = canvas.mapSettings().destinationCrs()
+        src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+        wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+
+        # Transform clicked point to source_layer CRS (for geometry) and WGS84 (for lon/lat attributes)
+        pt_layer = QgsPointXY(map_pt.x(), map_pt.y())
+        if dest_crs and dest_crs.isValid() and dest_crs != src_crs:
+            try:
+                pt_layer = QgsCoordinateTransform(dest_crs, src_crs, xform_ctx).transform(pt_layer)
+            except Exception:
+                return
+
+        pt_wgs = QgsPointXY(pt_layer.x(), pt_layer.y())
+        if src_crs != wgs84:
+            try:
+                pt_wgs = QgsCoordinateTransform(src_crs, wgs84, xform_ctx).transform(pt_wgs)
+            except Exception:
+                pass
+
+        new_lon = round(float(pt_wgs.x()), 7)
+        new_lat = round(float(pt_wgs.y()), 7)
+        new_lon_str = f"{new_lon:.7f}"
+        new_lat_str = f"{new_lat:.7f}"
+        new_geom = QgsGeometry.fromPointXY(pt_layer)
+
+        def _set_coord_attrs(lyr: QgsVectorLayer, fid_int: int) -> None:
+            flds = lyr.fields()
+            for col_name, num_val, str_val in (
+                ("longitude", new_lon, new_lon_str),
+                ("sf_longitude", new_lon, new_lon_str),
+                ("longitud", new_lon, new_lon_str),
+                ("x_geometry", new_lon, new_lon_str),
+                ("latitude", new_lat, new_lat_str),
+                ("sf_latitude", new_lat, new_lat_str),
+                ("latitud", new_lat, new_lat_str),
+                ("y_geometry", new_lat, new_lat_str),
+            ):
+                idx = flds.lookupField(col_name)
+                if idx != -1:
+                    ftype = flds.at(idx).type()
+                    val_to_set = num_val if ftype == QVariant.Double else str_val
+                    lyr.changeAttributeValue(fid_int, idx, val_to_set)
+
+        # Snapshot current state for instant multi-step Undo Move
+        _coord_cols = (
+            "longitude", "sf_longitude", "longitud", "x_geometry",
+            "latitude", "sf_latitude", "latitud", "y_geometry",
+        )
+        cur_src_feat = source_layer.getFeature(feat.id())
+        if not cur_src_feat or not cur_src_feat.isValid():
+            cur_src_feat = feat
+        old_src_geom = QgsGeometry(cur_src_feat.geometry()) if (cur_src_feat.geometry() and not cur_src_feat.geometry().isEmpty()) else None
+        old_src_attrs: Dict[int, Any] = {}
+        src_flds = source_layer.fields()
+        for cname in _coord_cols:
+            c_idx = src_flds.lookupField(cname)
+            if c_idx != -1:
+                old_src_attrs[c_idx] = cur_src_feat.attribute(c_idx)
+
+        undo_entry: Dict[str, Any] = {
+            "source_layer": source_layer,
+            "fid": int(feat.id()),
+            "old_geom": old_src_geom,
+            "old_src_attrs": old_src_attrs,
+            "err_layer": None,
+            "err_fid": None,
+            "old_err_geom": None,
+            "old_err_attrs": {},
+            "table": None,
+            "row_i": -1,
+            "old_cell_texts": [],
+            "recenter_prev_entry": None,
+            "had_recenter_entry": False,
+        }
+
+        prev_suppress = getattr(self, "_suppress_dirty_ui_refresh", False)
+        self._suppress_dirty_ui_refresh = True
+        try:
+            # 1. Update primary source_layer (Building Points GeoJSON)
+            if not source_layer.isEditable():
+                source_layer.startEditing()
+            source_layer.beginEditCommand("Move Point")
+            try:
+                source_layer.changeGeometry(feat.id(), new_geom)
+                _set_coord_attrs(source_layer, feat.id())
+            finally:
+                source_layer.endEditCommand()
+
+            # 2. Update active results error_layer & table row cells (or Recenter table) if available
+            row_ctx = getattr(self, "_preview_last_row_ctx", None)
+            if row_ctx and len(row_ctx) == 3:
+                err_layer, tbl, row_i = row_ctx
+                if is_valid_qobject(tbl) and 0 <= row_i < tbl.rowCount():
+                    undo_entry["table"] = tbl
+                    undo_entry["row_i"] = row_i
+                    if err_layer and err_layer.isValid():
+                        chk_it = tbl.item(row_i, 0)
+                        err_fid = chk_it.data(Qt.UserRole + 3) if chk_it is not None else None
+                        if err_fid is not None:
+                            try:
+                                err_fid_int = int(err_fid)
+                                cur_err_feat = err_layer.getFeature(err_fid_int)
+                                if cur_err_feat and cur_err_feat.isValid():
+                                    undo_entry["err_layer"] = err_layer
+                                    undo_entry["err_fid"] = err_fid_int
+                                    if err_layer.isSpatial() and cur_err_feat.geometry() and not cur_err_feat.geometry().isEmpty():
+                                        undo_entry["old_err_geom"] = QgsGeometry(cur_err_feat.geometry())
+                                    eflds = err_layer.fields()
+                                    for cname in _coord_cols:
+                                        e_idx = eflds.lookupField(cname)
+                                        if e_idx != -1:
+                                            undo_entry["old_err_attrs"][e_idx] = cur_err_feat.attribute(e_idx)
+                                if not err_layer.isEditable():
+                                    err_layer.startEditing()
+                                err_layer.beginEditCommand("Move Point")
+                                try:
+                                    if err_layer.isSpatial():
+                                        err_layer.changeGeometry(err_fid_int, new_geom)
+                                    _set_coord_attrs(err_layer, err_fid_int)
+                                finally:
+                                    err_layer.endEditCommand()
+                            except Exception:
+                                pass
+
+                    prev_pop = bool(tbl.property("is_populating"))
+                    tbl.setProperty("is_populating", True)
+                    try:
+                        for c_idx in range(1, tbl.columnCount()):
+                            h_it = tbl.horizontalHeaderItem(c_idx)
+                            c_low = h_it.text().strip().lower() if h_it else ""
+                            cell = tbl.item(row_i, c_idx)
+                            if cell is None:
+                                continue
+                            if c_low in ("sf_longitude", "longitude", "longitud", "x_geometry"):
+                                undo_entry["old_cell_texts"].append((c_idx, cell.text()))
+                                cell.setText(new_lon_str)
+                                self._style_table_cell(cell, "modified")
+                            elif c_low in ("sf_latitude", "latitude", "latitud", "y_geometry"):
+                                undo_entry["old_cell_texts"].append((c_idx, cell.text()))
+                                cell.setText(new_lat_str)
+                                self._style_table_cell(cell, "modified")
+                    finally:
+                        tbl.setProperty("is_populating", prev_pop)
+
+                    if tbl is getattr(self, "_recenter_table", None):
+                        if not hasattr(self, "_recenter_moved_coords"):
+                            self._recenter_moved_coords = {}
+                        fid_k = int(feat.id())
+                        if fid_k in self._recenter_moved_coords:
+                            undo_entry["had_recenter_entry"] = True
+                            undo_entry["recenter_prev_entry"] = self._recenter_moved_coords[fid_k]
+                        self._mark_recenter_row_state(row_i, "Moved")
+                        u_item = tbl.item(row_i, 2)
+                        u_str = u_item.text().strip() if u_item is not None else ""
+                        self._recenter_moved_coords[fid_k] = (u_str, new_lon_str, new_lat_str)
+        finally:
+            self._suppress_dirty_ui_refresh = prev_suppress
+
+        if not hasattr(self, "_move_point_undo_stack"):
+            self._move_point_undo_stack = []
+        self._move_point_undo_stack.append(undo_entry)
+        self._sync_preview_undo_btn()
+
+        # 3. Refresh ONLY the embedded Map View (preserving current extent so view doesn't jump)
+        updated_feat = source_layer.getFeature(feat.id())
+        if updated_feat and updated_feat.isValid():
+            self._preview_last_target = (source_layer, updated_feat)
+            if self._preview_rb_selected is not None:
+                self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
+                self._preview_rb_selected.addPoint(QgsPointXY(map_pt.x(), map_pt.y()))
+            if self._preview_rb_ring is not None:
+                self._preview_rb_ring.reset(QgsWkbTypes.PointGeometry)
+                self._preview_rb_ring.addPoint(QgsPointXY(map_pt.x(), map_pt.y()))
+        canvas.refresh()
+
+        if hasattr(self, "_lbl_preview_footer") and is_valid_qobject(self._lbl_preview_footer):
+            self._lbl_preview_footer.setText(
+                f"FID #{feat.id()} • ({new_lon_str}, {new_lat_str}) • Moved (Ctrl+Z to undo, Ctrl+S to save)"
+            )
+        if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+            self.lbl_footer_status.setText(
+                f"Moved FID #{feat.id()} to ({new_lon_str}, {new_lat_str}) (Ctrl+Z to undo, Ctrl+S to save)"
+            )
+        self._mark_unsaved_table_edit()
+
+    def _sync_preview_undo_btn(self) -> None:
+        """Update the Map View Undo button label and enabled state."""
+        btn = getattr(self, "_btn_preview_undo_move", None)
+        if btn is None or not is_valid_qobject(btn):
+            return
+        cnt = len(getattr(self, "_move_point_undo_stack", []) or [])
+        btn.setEnabled(cnt > 0)
+        btn.setText(f"Undo ({cnt})" if cnt > 0 else "Undo")
+
+    def _clear_move_point_undo_stack(self) -> None:
+        """Clear the Move Point undo history (called after Save or Discard)."""
+        if hasattr(self, "_move_point_undo_stack") and isinstance(self._move_point_undo_stack, list):
+            self._move_point_undo_stack.clear()
+        self._sync_preview_undo_btn()
+
+    def _on_shortcut_undo_move(self) -> None:
+        """Handle Ctrl+Z to undo the last point move (skipped if typing in an input widget)."""
+        if not is_valid_qobject(self) or not self.isActiveWindow():
+            return
+        focus_w = QApplication.focusWidget()
+        if isinstance(focus_w, (QLineEdit, QTextEdit)):
+            return
+        if getattr(self, "_move_point_undo_stack", None):
+            self._on_preview_undo_move()
+
+    def _on_preview_undo_move(self) -> None:
+        """Undo the most recent Move Point action (restores geometry, lon/lat attributes, and table cells)."""
+        if not is_valid_qobject(self):
+            return
+        stack = getattr(self, "_move_point_undo_stack", None)
+        if not stack:
+            self._sync_preview_undo_btn()
+            return
+
+        entry = stack.pop()
+        self._sync_preview_undo_btn()
+
+        source_layer = entry.get("source_layer")
+        fid_int = entry.get("fid")
+        old_geom = entry.get("old_geom")
+        old_src_attrs = entry.get("old_src_attrs") or {}
+
+        if not source_layer or not source_layer.isValid() or fid_int is None:
+            return
+
+        prev_suppress = getattr(self, "_suppress_dirty_ui_refresh", False)
+        self._suppress_dirty_ui_refresh = True
+        try:
+            # 1. Restore primary Building Points layer geometry & lon/lat attributes
+            if not source_layer.isEditable():
+                source_layer.startEditing()
+            source_layer.beginEditCommand("Undo Move Point")
+            try:
+                if old_geom is not None and not old_geom.isEmpty():
+                    source_layer.changeGeometry(fid_int, old_geom)
+                for c_idx, old_val in old_src_attrs.items():
+                    source_layer.changeAttributeValue(fid_int, c_idx, old_val)
+            finally:
+                source_layer.endEditCommand()
+
+            # 2. Restore validation error_layer if applicable
+            err_layer = entry.get("err_layer")
+            err_fid = entry.get("err_fid")
+            old_err_geom = entry.get("old_err_geom")
+            old_err_attrs = entry.get("old_err_attrs") or {}
+            if err_layer and err_layer.isValid() and err_fid is not None:
+                try:
+                    if not err_layer.isEditable():
+                        err_layer.startEditing()
+                    err_layer.beginEditCommand("Undo Move Point")
+                    try:
+                        if err_layer.isSpatial() and old_err_geom is not None and not old_err_geom.isEmpty():
+                            err_layer.changeGeometry(err_fid, old_err_geom)
+                        for e_idx, old_val in old_err_attrs.items():
+                            err_layer.changeAttributeValue(err_fid, e_idx, old_val)
+                    finally:
+                        err_layer.endEditCommand()
+                except Exception:
+                    pass
+
+            # 3. Restore table cells if table/row still valid
+            tbl = entry.get("table")
+            row_i = entry.get("row_i", -1)
+            old_cell_texts = entry.get("old_cell_texts") or []
+            if tbl is not None and is_valid_qobject(tbl) and 0 <= row_i < tbl.rowCount():
+                prev_pop = bool(tbl.property("is_populating"))
+                tbl.setProperty("is_populating", True)
+                try:
+                    for c_idx, old_txt in old_cell_texts:
+                        cell = tbl.item(row_i, c_idx)
+                        if cell is not None:
+                            cell.setText(old_txt)
+                finally:
+                    tbl.setProperty("is_populating", prev_pop)
+
+                if tbl is getattr(self, "_recenter_table", None) and hasattr(self, "_recenter_moved_coords"):
+                    if entry.get("had_recenter_entry"):
+                        self._recenter_moved_coords[fid_int] = entry.get("recenter_prev_entry")
+                    else:
+                        self._recenter_moved_coords.pop(fid_int, None)
+                        self._mark_recenter_row_state(row_i, "Pending")
+        finally:
+            self._suppress_dirty_ui_refresh = prev_suppress
+
+        # 4. Update Map View rubber bands & refresh canvas in-place (preserves extent)
+        canvas = getattr(self, "_preview_canvas", None)
+        restored_feat = source_layer.getFeature(fid_int)
+        if restored_feat and restored_feat.isValid():
+            self._preview_last_target = (source_layer, restored_feat)
+            if canvas is not None and is_valid_qobject(canvas) and old_geom is not None and not old_geom.isEmpty():
+                proj = self.project if self.project else QgsProject.instance()
+                tctx = proj.transformContext() if proj else QgsProject.instance().transformContext()
+                dest_crs = canvas.mapSettings().destinationCrs()
+                src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+                g_disp = QgsGeometry(old_geom)
+                if dest_crs and dest_crs.isValid() and src_crs != dest_crs:
+                    try:
+                        g_disp.transform(QgsCoordinateTransform(src_crs, dest_crs, tctx))
+                    except Exception:
+                        pass
+                pt_disp = g_disp.centroid().asPoint() if g_disp.type() != QgsWkbTypes.PointGeometry else g_disp.asPoint()
+                if self._preview_rb_selected is not None and is_valid_qobject(self._preview_rb_selected):
+                    self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
+                    self._preview_rb_selected.addPoint(pt_disp)
+                if self._preview_rb_ring is not None and is_valid_qobject(self._preview_rb_ring):
+                    self._preview_rb_ring.reset(QgsWkbTypes.PointGeometry)
+                    self._preview_rb_ring.addPoint(pt_disp)
+        if canvas is not None and is_valid_qobject(canvas):
+            canvas.refresh()
+
+        if hasattr(self, "_lbl_preview_footer") and is_valid_qobject(self._lbl_preview_footer):
+            self._lbl_preview_footer.setText(f"Undid move for FID #{fid_int}")
+        if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+            self.lbl_footer_status.setText(f"Undid last move for FID #{fid_int}.")
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+
+    def _zoom_main_canvas_to_feature(self, source_layer: QgsVectorLayer, feat: QgsFeature) -> None:
+        """Zoom the main QGIS map canvas to the exact same ~45m buffered extent used by Map View."""
+        if not self.iface or not self.iface.mapCanvas() or not feat or not feat.isValid():
+            return
+        geom = feat.geometry()
+        if not geom or geom.isEmpty():
+            return
+        canvas = self.iface.mapCanvas()
+        proj = self.project if self.project else QgsProject.instance()
+        dest_crs = canvas.mapSettings().destinationCrs()
+        if not dest_crs or not dest_crs.isValid():
+            dest_crs = source_layer.crs()
+        src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+        g_disp = QgsGeometry(geom)
+        if src_crs != dest_crs and dest_crs.isValid():
+            try:
+                xform = QgsCoordinateTransform(src_crs, dest_crs, proj.transformContext() if proj else QgsProject.instance().transformContext())
+                g_disp.transform(xform)
+            except Exception:
+                pass
+        disp_bb = g_disp.boundingBox()
+        pad = 0.00045 if (dest_crs and dest_crs.isGeographic()) else 45.0
+        if disp_bb.width() < pad * 2 or disp_bb.height() < pad * 2:
+            cx, cy = disp_bb.center().x(), disp_bb.center().y()
+            zoom_rect = QgsRectangle(cx - pad, cy - pad, cx + pad, cy + pad)
+        else:
+            zoom_rect = disp_bb.buffered(max(disp_bb.width(), disp_bb.height()) * 0.25)
+        canvas.setExtent(zoom_rect)
+        canvas.refresh()
+
+    def _get_active_table_context(self) -> Tuple[Optional[QgsVectorLayer], Optional[QTableWidget], str]:
+        """Return (error_layer, active_table, page_kind) for the currently visible workspace page."""
+        idx = self.main_stack.currentIndex() if hasattr(self, "main_stack") else 0
+        if idx == 3:
+            tbl = getattr(self, "_recenter_table", None)
+            return (None, tbl if is_valid_qobject(tbl) else None, "recenter")
+        if idx == 2:
+            tbl = getattr(self, "_deleted_table", None)
+            return (None, tbl if is_valid_qobject(tbl) else None, "deleted")
+        if idx == 0 and hasattr(self, "results_tab_widget"):
+            cur_widget = self.results_tab_widget.currentWidget()
+            if cur_widget is not None:
+                active_page = cur_widget
+                stacked = cur_widget.findChild(QStackedWidget, "stackedCategoryTables")
+                if stacked is not None and stacked.currentWidget() is not None:
+                    active_page = stacked.currentWidget()
+                val_id = active_page.property("val_id") or cur_widget.property("val_id")
+                tbl = active_page.findChild(QTableWidget)
+                err_layer = None
+                if val_id and hasattr(self, "_result_layers") and isinstance(self._result_layers, dict):
+                    info = self._result_layers.get(val_id)
+                    if isinstance(info, dict):
+                        err_layer = info.get("layer")
+                return (err_layer, tbl if is_valid_qobject(tbl) else None, "results")
+        return (None, None, "")
+
+    def _pick_preview_feature_at(self, map_pt: Any) -> bool:
+        """
+        Instantly pick the nearest Building Point within 14 px of *map_pt* on the Map View:
+        - Updates highlight rubber bands in-place (zero canvas redraw / zero zoom jump).
+        - Selects and scrolls to the matching row in the active table (Results / Deleted / Recenter).
+        Returns True if a point was found and selected.
+        """
+        if not is_valid_qobject(self) or map_pt is None:
+            return False
+        canvas = getattr(self, "_preview_canvas", None)
+        if canvas is None or not is_valid_qobject(canvas):
+            return False
+
+        source_layer = (
+            self._get_or_load_main_building_layer()
+            if hasattr(self, "_get_or_load_main_building_layer")
+            else None
+        )
+        if not source_layer or not source_layer.isValid() or not source_layer.isSpatial():
+            if self._preview_last_target and self._preview_last_target[0] and self._preview_last_target[0].isValid():
+                source_layer = self._preview_last_target[0]
+            else:
+                return False
+
+        proj = self.project if self.project else QgsProject.instance()
+        tctx = proj.transformContext() if proj else QgsProject.instance().transformContext()
+        dest_crs = canvas.mapSettings().destinationCrs()
+        src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+        tol_dest = max(canvas.mapUnitsPerPixel() * 14.0, 1e-9)
+
+        rect_dest = QgsRectangle(
+            map_pt.x() - tol_dest,
+            map_pt.y() - tol_dest,
+            map_pt.x() + tol_dest,
+            map_pt.y() + tol_dest,
+        )
+        search_rect = rect_dest
+        xform_to_dest = None
+        if dest_crs and dest_crs.isValid() and src_crs != dest_crs:
+            try:
+                xform_to_src = QgsCoordinateTransform(dest_crs, src_crs, tctx)
+                search_rect = xform_to_src.transformBoundingBox(rect_dest)
+                xform_to_dest = QgsCoordinateTransform(src_crs, dest_crs, tctx)
+            except Exception:
+                return False
+
+        best_feat = None
+        best_pt_dest = None
+        best_dist_sq = tol_dest * tol_dest
+        try:
+            req = QgsFeatureRequest().setFilterRect(search_rect)
+            for cand in source_layer.getFeatures(req):
+                cg = cand.geometry()
+                if not cg or cg.isEmpty():
+                    continue
+                cg_dest = QgsGeometry(cg)
+                if xform_to_dest is not None:
+                    cg_dest.transform(xform_to_dest)
+                cpt = cg_dest.centroid().asPoint() if cg_dest.type() != QgsWkbTypes.PointGeometry else cg_dest.asPoint()
+                d_sq = (cpt.x() - map_pt.x()) ** 2 + (cpt.y() - map_pt.y()) ** 2
+                if d_sq <= best_dist_sq:
+                    best_dist_sq = d_sq
+                    best_feat = QgsFeature(cand)
+                    best_pt_dest = cpt
+        except Exception:
+            return False
+
+        if best_feat is None or best_pt_dest is None:
+            return False
+
+        fid_int = int(best_feat.id())
+        uuid_str = ""
+        try:
+            f_map = {f.name().lower(): f.name() for f in source_layer.fields()}
+            for key in ("map_uuid", "sf_map_uuid", "uuid"):
+                if key in f_map:
+                    v = best_feat[f_map[key]]
+                    if v is not None and v != NULL and str(v).strip():
+                        uuid_str = str(v).strip()
+                        break
+        except Exception:
+            pass
+
+        # 1. Update Map View target & rubber bands in-place (instant, no canvas re-render)
+        self._preview_last_target = (source_layer, best_feat)
+        self._preview_has_focused_feature = True
+        if self._preview_rb_selected is not None and is_valid_qobject(self._preview_rb_selected):
+            self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
+            self._preview_rb_selected.addPoint(best_pt_dest)
+        if self._preview_rb_ring is not None and is_valid_qobject(self._preview_rb_ring):
+            self._preview_rb_ring.reset(QgsWkbTypes.PointGeometry)
+            self._preview_rb_ring.addPoint(best_pt_dest)
+
+        # 2. Match & select the corresponding row in the active table (fast in-memory scan)
+        err_layer, active_table, page_kind = self._get_active_table_context()
+        matched_row = -1
+        if active_table is not None and is_valid_qobject(active_table):
+            for r in range(active_table.rowCount()):
+                item0 = active_table.item(r, 0)
+                if item0 is None:
+                    continue
+                if page_kind == "recenter":
+                    r_fid = item0.data(Qt.UserRole + 1)
+                    if r_fid is not None:
+                        try:
+                            if int(r_fid) == fid_int:
+                                matched_row = r
+                                break
+                        except (ValueError, TypeError):
+                            pass
+                    if uuid_str:
+                        u_it = active_table.item(r, 2)
+                        if u_it is not None and u_it.text().strip() == uuid_str:
+                            matched_row = r
+                            break
+                else:
+                    r_fid = item0.data(Qt.UserRole)
+                    if r_fid is not None:
+                        try:
+                            if int(r_fid) == fid_int:
+                                matched_row = r
+                                break
+                        except (ValueError, TypeError):
+                            pass
+                    if uuid_str:
+                        r_uuid = item0.data(Qt.UserRole + 1)
+                        if r_uuid is not None and str(r_uuid).strip() == uuid_str:
+                            matched_row = r
+                            break
+
+            if matched_row != -1:
+                if active_table.isRowHidden(matched_row):
+                    active_table.setRowHidden(matched_row, False)
+                prev_block = active_table.blockSignals(True)
+                try:
+                    active_table.selectRow(matched_row)
+                    it_scroll = active_table.item(matched_row, 0)
+                    if it_scroll is not None:
+                        active_table.scrollToItem(it_scroll, QAbstractItemView.EnsureVisible)
+                finally:
+                    active_table.blockSignals(prev_block)
+                self._preview_last_row_ctx = (err_layer, active_table, matched_row)
+                if page_kind == "recenter":
+                    self._recenter_current_fid = fid_int
+            else:
+                self._preview_last_row_ctx = None
+        else:
+            self._preview_last_row_ctx = None
+
+        # 3. Update status labels
+        in_list_note = (
+            f"row #{matched_row + 1} selected"
+            if matched_row != -1
+            else "not in current list"
+        )
+        btn_move = getattr(self, "_btn_preview_move_point", None)
+        move_active = bool(btn_move is not None and is_valid_qobject(btn_move) and btn_move.isChecked())
+        hint = "Left-click to move, Right-click another point to switch" if move_active else "Press Ctrl+M or click Move Point to relocate"
+        if hasattr(self, "_lbl_preview_footer") and is_valid_qobject(self._lbl_preview_footer):
+            self._lbl_preview_footer.setText(f"Selected FID #{fid_int} ({in_list_note})")
+        if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+            self.lbl_footer_status.setText(f"Selected FID #{fid_int} ({in_list_note}) — {hint}")
+        return True
 
     def keyPressEvent(self, event):
         """Allow Esc to exit Move Point mode cleanly without closing the dialog."""
@@ -1486,31 +4334,4030 @@ class CbmsmvDialog(
                             pass
         return super().eventFilter(obj, event)
 
+    def _hide_preview_snap_bubble(self) -> None:
+        """Clear the 12px snap ring and hide the floating point attribute bubble."""
+        self._preview_last_snap_key = None
+        try:
+            if hasattr(self, "_preview_rb_snap") and self._preview_rb_snap is not None and is_valid_qobject(self._preview_rb_snap):
+                self._preview_rb_snap.reset(QgsWkbTypes.PointGeometry)
+            if hasattr(self, "_preview_bubble") and self._preview_bubble is not None and is_valid_qobject(self._preview_bubble):
+                self._preview_bubble.hide()
+        except Exception:
+            pass
+
+    def _process_preview_hover_snap(self) -> None:
+        """Snap to the nearest Building Point within 12 px of the cursor and display the floating attribute bubble."""
+        if not is_valid_qobject(self) or not hasattr(self, "_preview_panel") or not self._preview_panel.isVisible():
+            self._hide_preview_snap_bubble()
+            return
+        canvas = getattr(self, "_preview_canvas", None)
+        map_pt = getattr(self, "_preview_hover_pt", None)
+        if canvas is None or not is_valid_qobject(canvas) or map_pt is None:
+            self._hide_preview_snap_bubble()
+            return
+
+        source_layer = self._resolve_preview_inspect_layer()
+        if not source_layer or not source_layer.isValid() or not source_layer.isSpatial():
+            self._hide_preview_snap_bubble()
+            return
+
+        proj = self.project if self.project else QgsProject.instance()
+        dest_crs = canvas.mapSettings().destinationCrs()
+        src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+        tol_dest = max(canvas.mapUnitsPerPixel() * 12.0, 1e-9)
+        is_poly_layer = source_layer.geometryType() == QgsWkbTypes.PolygonGeometry
+
+        # Build 12 px search rectangle in source_layer CRS
+        rect_dest = QgsRectangle(
+            map_pt.x() - tol_dest,
+            map_pt.y() - tol_dest,
+            map_pt.x() + tol_dest,
+            map_pt.y() + tol_dest,
+        )
+        search_rect = rect_dest
+        xform_to_dest = None
+        if dest_crs and dest_crs.isValid() and src_crs != dest_crs:
+            try:
+                tctx = proj.transformContext() if proj else QgsProject.instance().transformContext()
+                xform_to_src = QgsCoordinateTransform(dest_crs, src_crs, tctx)
+                search_rect = xform_to_src.transformBoundingBox(rect_dest)
+                xform_to_dest = QgsCoordinateTransform(src_crs, dest_crs, tctx)
+            except Exception:
+                self._hide_preview_snap_bubble()
+                return
+
+        # Find nearest point within 12 px (or polygon containing cursor)
+        best_feat = None
+        best_geom_dest = None
+        best_dist_sq = tol_dest * tol_dest
+        cursor_geom_dest = QgsGeometry.fromPointXY(map_pt)
+        try:
+            req = QgsFeatureRequest().setFilterRect(search_rect)
+            for cand in source_layer.getFeatures(req):
+                cg = cand.geometry()
+                if not cg or cg.isEmpty():
+                    continue
+                cg_dest = QgsGeometry(cg)
+                if xform_to_dest is not None:
+                    cg_dest.transform(xform_to_dest)
+                if is_poly_layer:
+                    if cg_dest.contains(cursor_geom_dest) or cg_dest.intersects(cursor_geom_dest):
+                        best_feat = cand
+                        best_geom_dest = cursor_geom_dest
+                        break
+                else:
+                    cpt = cg_dest.centroid().asPoint() if cg_dest.type() != QgsWkbTypes.PointGeometry else cg_dest.asPoint()
+                    d_sq = (cpt.x() - map_pt.x()) ** 2 + (cpt.y() - map_pt.y()) ** 2
+                    if d_sq <= best_dist_sq:
+                        best_dist_sq = d_sq
+                        best_feat = cand
+                        best_geom_dest = cg_dest
+        except Exception:
+            self._hide_preview_snap_bubble()
+            return
+
+        if best_feat is None or best_geom_dest is None:
+            self._hide_preview_snap_bubble()
+            return
+
+        # Lock 12px snap ring onto exact point geometry (for point/line layers)
+        if self._preview_rb_snap is not None and is_valid_qobject(self._preview_rb_snap):
+            self._preview_rb_snap.reset(QgsWkbTypes.PointGeometry)
+            if not is_poly_layer:
+                self._preview_rb_snap.setToGeometry(best_geom_dest, None)
+
+        # Build floating bubble HTML only when snapped feature changes (zero lag while hovering same feature)
+        snap_key = (source_layer.id(), best_feat.id())
+        if snap_key != self._preview_last_snap_key and self._preview_bubble_lbl is not None:
+            self._preview_last_snap_key = snap_key
+            colors = self._get_theme_colors()
+            f_map = {f.name().lower(): f.name() for f in source_layer.fields()}
+            common_cols = [
+                ("map_uuid", ("map_uuid", "sf_map_uuid", "ref_map_uuid", "mapid", "uuid")),
+                ("en_code", ("en_code", "sf_en_code")),
+                ("bsn_geoid", ("bsn_geoid", "sf_bsn_geoid", "ref_bsn_geoid")),
+                ("ea_geocode", ("ea_geocode", "sf_ea_geocode", "ref_ea_geocode", "geocode")),
+                ("region_code", ("region_code", "sf_region_code", "reg_code")),
+                ("province_code", ("province_code", "sf_province_code", "prov_code")),
+                ("city_mun_code", ("city_mun_code", "sf_city_mun_code", "mun_code")),
+                ("barangay_code", ("barangay_code", "sf_barangay_code", "barangay__code", "bgy_code")),
+                ("ean", ("ean", "sf_ean", "ea_code")),
+                ("bsn", ("bsn", "sf_bsn", "bsn_code")),
+                ("longitude", ("longitude", "sf_longitude", "ref_longitude")),
+                ("latitude", ("latitude", "sf_latitude", "ref_latitude")),
+                ("pos_longit", ("pos_longit", "sf_pos_longit")),
+                ("pos_latitu", ("pos_latitu", "sf_pos_latitu")),
+                ("remarks", ("remarks", "sf_remarks")),
+                ("is_deleted", ("is_deleted", "sf_is_deleted")),
+            ]
+
+            def _esc(s: str) -> str:
+                return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+            rows_html = [
+                f"<tr><td style='color:{colors['text_secondary']}; padding:1px 8px 1px 0;'><b>FID</b></td>"
+                f"<td style='color:{colors['title']}; font-weight:bold;'>#{best_feat.id()}</td></tr>"
+            ]
+            shown_real_cols = set()
+            for label_key, aliases in common_cols:
+                real_col = next((f_map[a] for a in aliases if a in f_map), None)
+                if not real_col:
+                    continue
+                shown_real_cols.add(real_col)
+                raw_v = best_feat[real_col]
+                if raw_v is None or raw_v == NULL or str(raw_v).strip() == "":
+                    val_html = f"<span style='color:{colors['text_muted']};'>NULL</span>"
+                else:
+                    val_s = str(raw_v).strip()
+                    if label_key == "is_deleted" and val_s.lower() in ("true", "1", "t", "yes", "deleted"):
+                        val_html = f"<span style='color:{colors['danger_text']}; font-weight:bold;'>true</span>"
+                    else:
+                        val_html = _esc(val_s)
+                rows_html.append(
+                    f"<tr><td style='color:{colors['text_secondary']}; padding:1px 8px 1px 0;'>{label_key}</td>"
+                    f"<td style='color:{colors['text_primary']};'>{val_html}</td></tr>"
+                )
+
+            # If inspecting a custom/reference layer with few common columns, include up to 8 extra non-empty fields
+            if len(shown_real_cols) < 3:
+                extra_added = 0
+                for fld in source_layer.fields():
+                    fn = fld.name()
+                    if fn in shown_real_cols or fn.lower() == "fid":
+                        continue
+                    raw_v = best_feat[fn]
+                    if raw_v is None or raw_v == NULL or str(raw_v).strip() == "":
+                        continue
+                    rows_html.append(
+                        f"<tr><td style='color:{colors['text_secondary']}; padding:1px 8px 1px 0;'>{_esc(fn)}</td>"
+                        f"<td style='color:{colors['text_primary']};'>{_esc(str(raw_v).strip())}</td></tr>"
+                    )
+                    extra_added += 1
+                    if extra_added >= 8:
+                        break
+
+            html = (
+                f"<div style='font-weight:bold; color:{colors['title']}; margin-bottom:4px; "
+                f"border-bottom:1px solid {colors['border']}; padding-bottom:3px;'>"
+                f"{_esc(source_layer.name())}</div>"
+                f"<table cellspacing='0' cellpadding='0'>{''.join(rows_html)}</table>"
+            )
+            self._preview_bubble_lbl.setText(html)
+            self._preview_bubble.adjustSize()
+
+        # Position floating bubble cleanly beside the snapped point on screen
+        if self._preview_bubble is not None and is_valid_qobject(self._preview_bubble):
+            try:
+                spt = best_geom_dest.centroid().asPoint() if best_geom_dest.type() != QgsWkbTypes.PointGeometry else best_geom_dest.asPoint()
+                pix = canvas.getCoordinateTransform().transform(spt)
+                global_pt = canvas.mapToGlobal(QPoint(int(pix.x()), int(pix.y())))
+                bx = global_pt.x() + 16
+                by = global_pt.y() - self._preview_bubble.height() - 12
+                screen = QApplication.screenAt(global_pt) or QApplication.primaryScreen()
+                if screen:
+                    sg = screen.availableGeometry()
+                    if bx + self._preview_bubble.width() > sg.right():
+                        bx = global_pt.x() - self._preview_bubble.width() - 16
+                    if by < sg.top():
+                        by = global_pt.y() + 18
+                self._preview_bubble.move(bx, by)
+                if not self._preview_bubble.isVisible():
+                    self._preview_bubble.show()
+            except Exception:
+                pass
+
+    def _cleanup_feature_preview(self) -> None:
+        """Safely stop preview rendering and release rubber bands before dialog destruction."""
+        try:
+            if hasattr(self, "_preview_timer") and self._preview_timer:
+                self._preview_timer.stop()
+            if hasattr(self, "_preview_hover_timer") and self._preview_hover_timer:
+                self._preview_hover_timer.stop()
+            self._hide_preview_snap_bubble()
+            for rb_name in ("_preview_rb_selected", "_preview_rb_ring", "_preview_rb_nearby", "_preview_rb_snap"):
+                rb = getattr(self, rb_name, None)
+                if rb is not None and is_valid_qobject(rb):
+                    rb.reset(QgsWkbTypes.PointGeometry)
+            if hasattr(self, "_preview_canvas") and self._preview_canvas and is_valid_qobject(self._preview_canvas):
+                self._preview_canvas.stopRendering()
+                self._preview_canvas.setRenderFlag(False)
+                self._preview_canvas.setLayers([])
+            self._preview_last_target = None
+        except Exception:
+            pass
+
+    def _create_summary_tab(
+        self,
+        execution_summary: List[Dict[str, Any]],
+        result_layers: Dict[str, Dict[str, Any]],
+    ) -> QWidget:
+        """Create the Summary Scorecard tab showing all executed rules with search, filtering, and sorting."""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        # Top KPI Scorecards
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+
+        total_rules = len(execution_summary)
+        flagged_rules = sum(1 for s in execution_summary if s.get("features_flagged", 0) > 0)
+        clean_rules = sum(1 for s in execution_summary if s.get("features_flagged", 0) == 0 and not str(s.get("status", "")).startswith(("Error", "Failed")))
+        total_flags = sum(s.get("features_flagged", 0) for s in execution_summary)
+        error_rules = total_rules - flagged_rules - clean_rules
+
+        colors = self._get_theme_colors()
+
+        # Scorecards with click-to-filter capability
+        kpi_colors = {
+            "tested": "#4DA3FF" if self.is_dark else "#2980B9",
+            "passed": "#48BB78" if self.is_dark else "#27AE60",
+            "flagged": "#F56565" if self.is_dark else "#E53E3E",
+            "total": "#FC8181" if self.is_dark else "#C53030",
+        }
+        self._create_kpi_card(kpi_row, "Rules Tested", str(total_rules), kpi_colors["tested"], on_click=lambda: combo_filter.setCurrentIndex(0))
+        self._create_kpi_card(kpi_row, "Passed (Clean)", str(clean_rules), kpi_colors["passed"], on_click=lambda: combo_filter.setCurrentIndex(2))
+        self._create_kpi_card(kpi_row, "Rules Flagged", str(flagged_rules), kpi_colors["flagged"], on_click=lambda: combo_filter.setCurrentIndex(1))
+        self._create_kpi_card(kpi_row, "Total Issues", f"{total_flags:,}", kpi_colors["total"], on_click=lambda: combo_sort.setCurrentIndex(1))
+
+        layout.addLayout(kpi_row)
+
+        # Filter & Search Toolbar (styled same as category nav bar)
+        filter_frame = QFrame()
+        filter_frame.setObjectName("summaryFilterFrame")
+        filter_frame.setStyleSheet(f"""
+            #summaryFilterFrame {{
+                background-color: {colors['card_bg']};
+                border: 1px solid {colors['border']};
+                border-radius: 5px;
+            }}
+        """)
+        filter_bar = QHBoxLayout(filter_frame)
+        filter_bar.setContentsMargins(8, 6, 8, 6)
+        filter_bar.setSpacing(8)
+
+        # 1. Search Box
+        search_edit = QLineEdit()
+        filter_icon = QgsApplication.getThemeIcon("mActionFilter.svg")
+        if not filter_icon.isNull():
+            search_edit.addAction(filter_icon, QLineEdit.LeadingPosition)
+        search_edit.setPlaceholderText("Search validation ID or check name...")
+        search_edit.setClearButtonEnabled(True)
+        search_edit.setStyleSheet(f"""
+            QLineEdit {{
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 4px 8px;
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                font-size: 11px;
+            }}
+            QLineEdit:focus {{
+                border-color: {colors['border_focus']};
+            }}
+        """)
+        filter_bar.addWidget(search_edit, stretch=2)
+
+        # 2. Status Filter Combo
+        combo_filter = QComboBox()
+        combo_filter.addItem(f"Show: All Rules ({total_rules})", "all")
+        crit_icon = QgsApplication.getThemeIcon("mIconCritical.svg")
+        combo_filter.addItem(crit_icon if not crit_icon.isNull() else QIcon(), f"Flagged Only ({flagged_rules})", "flagged")
+        succ_icon = QgsApplication.getThemeIcon("mIconSuccess.svg")
+        combo_filter.addItem(succ_icon if not succ_icon.isNull() else QIcon(), f"Clean Only ({clean_rules})", "clean")
+        if error_rules > 0:
+            warn_icon = QgsApplication.getThemeIcon("mIconWarning.svg")
+            combo_filter.addItem(warn_icon if not warn_icon.isNull() else QIcon(), f"Errors Only ({error_rules})", "error")
+        combo_filter.setStyleSheet(f"""
+            QComboBox {{
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 4px 10px;
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                font-size: 11px;
+                min-width: 140px;
+            }}
+            QComboBox:focus {{
+                border-color: {colors['border_focus']};
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                selection-background-color: {colors['selected_item_bg']};
+                selection-color: {colors['selected_item_text']};
+            }}
+        """)
+        filter_bar.addWidget(combo_filter)
+
+        # 3. Category Filter Combo
+        combo_cat_filter = QComboBox()
+        combo_cat_filter.addItem("Category: All", "all")
+        used_cats = []
+        for s in execution_summary:
+            ck = s.get("category") or get_rule_category(s.get("id", ""))
+            if ck not in used_cats:
+                used_cats.append(ck)
+        ordered_cats = [k for k in CBMS_MV_CATEGORIES.keys() if k in used_cats] + [k for k in used_cats if k not in CBMS_MV_CATEGORIES]
+        for ck in ordered_cats:
+            c_info = get_category_info(ck)
+            c_count = sum(1 for s in execution_summary if (s.get("category") or get_rule_category(s.get("id", ""))) == ck)
+            c_icon = QgsApplication.getThemeIcon(c_info["icon"])
+            combo_cat_filter.addItem(c_icon if not c_icon.isNull() else QIcon(), f"{c_info['label']} ({c_count})", ck)
+        combo_cat_filter.setStyleSheet(f"""
+            QComboBox {{
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 4px 10px;
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                font-size: 11px;
+                min-width: 145px;
+            }}
+            QComboBox:focus {{
+                border-color: {colors['border_focus']};
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                selection-background-color: {colors['selected_item_bg']};
+                selection-color: {colors['selected_item_text']};
+            }}
+        """)
+        filter_bar.addWidget(combo_cat_filter)
+
+        # 4. Quick Sort Helper Combo
+        combo_sort = QComboBox()
+        combo_sort.addItem("Sort: Default", (7, Qt.AscendingOrder))
+        combo_sort.addItem("Sort: Remaining Flags (High → Low)", (5, Qt.DescendingOrder))
+        combo_sort.addItem("Sort: Remaining Flags (Low → High)", (5, Qt.AscendingOrder))
+        combo_sort.addItem("Sort: Status (Flagged First)", (0, Qt.AscendingOrder))
+        combo_sort.addItem("Sort: Category (A → Z)", (1, Qt.AscendingOrder))
+        combo_sort.addItem("Sort: Validation ID (A → Z)", (2, Qt.AscendingOrder))
+        combo_sort.addItem("Sort: Check Name (A → Z)", (3, Qt.AscendingOrder))
+        combo_sort.setStyleSheet(f"""
+            QComboBox {{
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 4px 10px;
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                font-size: 11px;
+                min-width: 165px;
+            }}
+            QComboBox:focus {{
+                border-color: {colors['border_focus']};
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                selection-background-color: {colors['selected_item_bg']};
+                selection-color: {colors['selected_item_text']};
+            }}
+        """)
+        filter_bar.addWidget(combo_sort)
+
+        # 5. Visible count label
+        lbl_visible_count = QLabel(f"Showing {total_rules} of {total_rules} rules")
+        lbl_visible_count.setStyleSheet(f"color: {colors['text_secondary']}; font-size: 10.5px; font-weight: 500;")
+        filter_bar.addWidget(lbl_visible_count)
+
+        layout.addWidget(filter_frame)
+
+        # Scorecard Table
+        tab.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        table = QTableWidget()
+        table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        table.setColumnCount(8)
+        table.setHorizontalHeaderLabels([
+            "Status",
+            "Category",
+            "Validation ID",
+            "Validation Check Name",
+            "Description",
+            "Issues Flagged",
+            "Action",
+            "Workflow Rank",
+        ])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        table.horizontalHeader().setStretchLastSection(False)
+        table.setColumnHidden(7, True)
+        table.setWordWrap(True)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setRowCount(len(execution_summary))
+
+        rule_desc_map = {
+            r.get("id", ""): r.get("desc", "")
+            for r in getattr(self, "_rules", [])
+            if isinstance(r, dict)
+        }
+        for r_vid, r_item in result_layers.items():
+            if r_vid not in rule_desc_map and isinstance(r_item, dict):
+                r_obj = r_item.get("rule")
+                if isinstance(r_obj, dict) and r_obj.get("desc"):
+                    rule_desc_map[r_vid] = r_obj.get("desc", "")
+
+        ordered_summary = sorted(
+            execution_summary,
+            key=lambda item: get_rule_workflow_info(
+                item.get("id", ""),
+                flags=item.get("features_flagged", 0),
+                status=item.get("status", ""),
+            )[0]
+        )
+
+        for row, s in enumerate(ordered_summary):
+            val_id = s.get("id", "")
+            name = s.get("name", "")
+            desc = (s.get("desc") or rule_desc_map.get(val_id, "") or "").strip()
+            status = s.get("status", "")
+            flags = s.get("features_flagged", 0)
+            has_layer = val_id in result_layers
+
+            # Workflow rank & phase label for dependency-based sorting
+            wf_rank, wf_phase = get_rule_workflow_info(val_id, flags=flags, status=status)
+
+            # 0. Status Badge
+            if flags > 0:
+                status_item = SortableTableWidgetItem("Flagged")
+                crit_icon = QgsApplication.getThemeIcon("mIndicatorBadLayer.svg")
+                if not crit_icon.isNull():
+                    status_item.setIcon(crit_icon)
+                status_item.setForeground(QColor("#FC8181" if self.is_dark else "#C53030"))
+                status_item.setData(Qt.UserRole, 0)
+            elif str(status).startswith(("Error", "Failed")):
+                status_item = SortableTableWidgetItem("Error")
+                warn_icon = QgsApplication.getThemeIcon("mIconWarning.svg")
+                if not warn_icon.isNull():
+                    status_item.setIcon(warn_icon)
+                status_item.setForeground(QColor("#F6AD55" if self.is_dark else "#DD6B20"))
+                status_item.setData(Qt.UserRole, 1)
+            else:
+                status_item = SortableTableWidgetItem("Clean")
+                succ_icon = QgsApplication.getThemeIcon("mIconSuccess.svg")
+                if not succ_icon.isNull():
+                    status_item.setIcon(succ_icon)
+                status_item.setForeground(QColor("#48BB78" if self.is_dark else "#27AE60"))
+                status_item.setData(Qt.UserRole, 2)
+            status_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+            status_item.setTextAlignment(Qt.AlignCenter)
+            status_item.setToolTip(f"Status: {status_item.text()}\nWorkflow Priority: {wf_phase}")
+            table.setItem(row, 0, status_item)
+
+            # 1. Category
+            cat_key = s.get("category") or get_rule_category(val_id)
+            cat_info = get_category_info(cat_key)
+            cat_item = SortableTableWidgetItem(cat_info["label"])
+            c_ic = QgsApplication.getThemeIcon(cat_info["icon"])
+            if not c_ic.isNull():
+                cat_item.setIcon(c_ic)
+            cat_item.setData(Qt.UserRole, cat_key)
+            cat_item.setFont(QFont("Segoe UI", 9))
+            cat_item.setToolTip(f"Category: {cat_info['label']} — {cat_info['desc']}\nWorkflow Priority: {wf_phase}")
+            table.setItem(row, 1, cat_item)
+
+            # 2. Validation ID
+            id_item = SortableTableWidgetItem(val_id)
+            id_item.setFont(QFont("Consolas", 9))
+            id_item.setData(Qt.UserRole, val_id)
+            id_item.setToolTip(f"Validation ID: {val_id}\nWorkflow Priority: {wf_phase}")
+            table.setItem(row, 2, id_item)
+
+            # 3. Check Name
+            name_item = SortableTableWidgetItem(name)
+            name_item.setData(Qt.UserRole, name.lower())
+            name_tooltip = f"{name}\n\n{desc}\n\nRecommended Order: {wf_phase}" if desc else f"{name}\n\nRecommended Order: {wf_phase}"
+            name_item.setToolTip(name_tooltip)
+            table.setItem(row, 3, name_item)
+
+            # 4. Description
+            desc_item = SortableTableWidgetItem(desc)
+            desc_item.setData(Qt.UserRole, desc.lower())
+            desc_item.setForeground(QColor(colors["text_secondary"]))
+            desc_item.setToolTip(desc if desc else name)
+            table.setItem(row, 4, desc_item)
+
+            # 5. Issues Flagged (numeric comparison)
+            flags_item = SortableTableWidgetItem(f"{flags:,}")
+            flags_item.setTextAlignment(Qt.AlignCenter)
+            flags_item.setData(Qt.UserRole, int(flags))
+            if flags > 0:
+                flags_item.setForeground(QColor("#FC8181" if self.is_dark else "#C53030"))
+                flags_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+            else:
+                flags_item.setForeground(QColor("#48BB78" if self.is_dark else "#27AE60"))
+            table.setItem(row, 5, flags_item)
+
+            # 6. Action Item (clickable item avoids setCellWidget detachment bug during sorting)
+            if flags > 0 and has_layer:
+                act_item = SortableTableWidgetItem("View Tab")
+                fwd_icon = QgsApplication.getThemeIcon("mActionForward.svg")
+                if not fwd_icon.isNull():
+                    act_item.setIcon(fwd_icon)
+                act_item.setTextAlignment(Qt.AlignCenter)
+                act_item.setForeground(QColor(colors["accent_light_text"]))
+                act_item.setBackground(QColor(colors["accent_light"]))
+                act_item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                act_item.setData(Qt.UserRole, 0)
+                act_item.setToolTip(f"Click or double-click to switch to '{val_id}' results tab")
+                table.setItem(row, 6, act_item)
+            else:
+                empty_act = SortableTableWidgetItem("—")
+                empty_act.setTextAlignment(Qt.AlignCenter)
+                empty_act.setForeground(QColor(colors["text_muted"]))
+                empty_act.setData(Qt.UserRole, 1)
+                table.setItem(row, 6, empty_act)
+
+            # 7. Workflow Rank (Hidden column for native Qt item sorting)
+            rank_item = SortableTableWidgetItem(str(wf_rank))
+            rank_item.setData(Qt.UserRole, int(wf_rank))
+            table.setItem(row, 7, rank_item)
+
+            # Ensure all summary scorecard items are strictly read-only
+            for col_i in range(8):
+                it = table.item(row, col_i)
+                if it:
+                    it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+
+        # Filter logic
+        def _apply_filter():
+            search_txt = search_edit.text().strip().lower()
+            mode = combo_filter.currentData()
+            sel_cat = combo_cat_filter.currentData()
+            visible = 0
+            for r in range(table.rowCount()):
+                st_item = table.item(r, 0)
+                cat_item = table.item(r, 1)
+                id_item = table.item(r, 2)
+                name_item = table.item(r, 3)
+                desc_item = table.item(r, 4)
+                flag_item = table.item(r, 5)
+                if not (st_item and cat_item and id_item and name_item and desc_item and flag_item):
+                    continue
+                flags_val = flag_item.data(Qt.UserRole) or 0
+                st_rank = st_item.data(Qt.UserRole)
+                cat_val = cat_item.data(Qt.UserRole) or ""
+
+                match_mode = True
+                if mode == "flagged":
+                    match_mode = (flags_val > 0)
+                elif mode == "clean":
+                    match_mode = (flags_val == 0 and st_rank == 2)
+                elif mode == "error":
+                    match_mode = (st_rank == 1)
+
+                match_cat = True
+                if sel_cat and sel_cat != "all":
+                    match_cat = (cat_val == sel_cat)
+
+                match_search = True
+                if search_txt:
+                    match_search = (
+                        search_txt in id_item.text().lower()
+                        or search_txt in name_item.text().lower()
+                        or search_txt in desc_item.text().lower()
+                        or search_txt in cat_item.text().lower()
+                    )
+
+                show = match_mode and match_cat and match_search
+                table.setRowHidden(r, not show)
+                if show:
+                    visible += 1
+
+            lbl_visible_count.setText(f"Showing {visible} of {table.rowCount()} rules")
+
+        search_edit.textChanged.connect(_apply_filter)
+        combo_filter.currentIndexChanged.connect(_apply_filter)
+        combo_cat_filter.currentIndexChanged.connect(_apply_filter)
+
+        # Sort combo handler
+        def _on_sort_changed(index):
+            data = combo_sort.itemData(index)
+            if data and isinstance(data, (tuple, list)):
+                col, order = data
+                if col >= 0:
+                    table.sortItems(col, order)
+
+        combo_sort.currentIndexChanged.connect(_on_sort_changed)
+
+        # Connect cell click and double-click to jump to tab
+        def _on_summary_cell_clicked(row, col):
+            if col == 6:
+                id_it = table.item(row, 2)
+                if id_it:
+                    self._jump_to_result_tab(id_it.text())
+
+        def _on_summary_row_double_clicked(row, col):
+            id_it = table.item(row, 2)
+            if id_it:
+                self._jump_to_result_tab(id_it.text())
+
+        table.cellClicked.connect(_on_summary_cell_clicked)
+        table.cellDoubleClicked.connect(_on_summary_row_double_clicked)
+
+        # Enable sorting & horizontal scroll
+        table.setSortingEnabled(True)
+        enable_shift_scroll(table)
+
+        # Default sort: Recommended Workflow (Phase 1 → 4) so operators follow the logical fix pipeline
+        table.sortItems(7, Qt.AscendingOrder)
+
+        # Size compact columns to contents and give Name/Description generous initial widths,
+        # while keeping every column user-resizable via QHeaderView.Interactive.
+        for col_i in (0, 1, 2, 5, 6):
+            table.resizeColumnToContents(col_i)
+            table.setColumnWidth(col_i, table.columnWidth(col_i) + 12)
+        table.setColumnWidth(3, 240)
+        table.setColumnWidth(4, 300)
+        table.resizeRowsToContents()
+        table.horizontalHeader().sectionResized.connect(lambda *_: table.resizeRowsToContents())
+        combo_sort.setCurrentIndex(0)
+
+        layout.addWidget(table, stretch=1)
+        return tab
+
+    def _jump_to_result_tab(self, val_id: str):
+        """Switch results_tab_widget to the category tab and check matching val_id."""
+        if not val_id:
+            return
+        target = str(val_id)
+        for ti in range(1, self.results_tab_widget.count()):
+            tab_widget = self.results_tab_widget.widget(ti)
+            if not tab_widget:
+                continue
+            combo = tab_widget.findChild(QComboBox, "comboCategoryChecks")
+            if combo:
+                idx = combo.findData(target)
+                if idx >= 0:
+                    self.results_tab_widget.setCurrentIndex(ti)
+                    combo.setCurrentIndex(idx)
+                    return
+            if target in self.results_tab_widget.tabText(ti):
+                self.results_tab_widget.setCurrentIndex(ti)
+                return
+
+    def _create_result_layer_tab(
+        self,
+        val_id: str,
+        check_name: str,
+        layer: QgsVectorLayer,
+        count: int,
+        rule: Optional[Dict[str, Any]] = None,
+    ) -> QWidget:
+        """Create an interactive feature table tab with in-place cell editing, multiselect, and fix actions."""
+        tab = QWidget()
+        tab.setProperty("val_id", val_id)
+        tab.setProperty("check_name", check_name)
+
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        # Resolve target columns for highlighting, chips, and auto-scroll
+        field_names = [f.name() for f in layer.fields()] if layer and layer.isValid() else []
+        rule_target_fields = rule.get("target_fields") if rule else None
+        target_cols = resolve_target_columns(val_id, field_names, rule_target_fields)
+        has_auto_fix = bool(has_fix(val_id))
+
+        tab.setProperty("target_cols", target_cols)
+        tab.setProperty("field_names", field_names)
+
+        # Title, description & count (Header above toolbar)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        colors = self._get_theme_colors()
+        rule_desc = (rule.get("desc", "") if rule else "").strip()
+        if not rule_desc:
+            rule_desc = next(
+                (r.get("desc", "").strip() for r in getattr(self, "_rules", []) if r.get("id") == val_id),
+                "",
+            )
+
+        lbl_vname = QLabel(f"<b>{check_name}</b>")
+        lbl_vname.setWordWrap(True)
+        lbl_vname.setToolTip(
+            f"{check_name}\n{rule_desc}\n(Validation ID: {val_id})"
+            if rule_desc
+            else f"{check_name}\n(Validation ID: {val_id})"
+        )
+        lbl_vname.setStyleSheet(f"font-size: 11px; color: {colors['title']};")
+        title_box.addWidget(lbl_vname)
+
+        if rule_desc and rule_desc.lower() != check_name.strip().lower():
+            lbl_vdesc = QLabel(rule_desc)
+            lbl_vdesc.setWordWrap(True)
+            lbl_vdesc.setStyleSheet(f"font-size: 10.5px; color: {colors['text_secondary']};")
+            title_box.addWidget(lbl_vdesc)
+        
+        success_col = "#3FB950" if self.is_dark else "#2F855A"
+        danger_col = "#FC8181" if self.is_dark else "#C53030"
+        if count == 0:
+            lbl_vcount = QLabel(
+                f"<span style='color: {success_col}; font-weight: bold;'>0 flagged features.</span> "
+                "All issues for this validation check are resolved!"
+            )
+        else:
+            lbl_vcount = QLabel(
+                f"<span style='color: {danger_col}; font-weight: bold;'>{count:,}</span> flagged feature(s) detected. "
+                f"Click row to zoom; double-click cell to edit in-place."
+            )
+        lbl_vcount.setWordWrap(False)
+        lbl_vcount.setToolTip("Click row to zoom; double-click cell to edit in-place.")
+        lbl_vcount.setStyleSheet(f"font-size: 10px; color: {colors['text_secondary']};")
+        title_box.addWidget(lbl_vcount)
+        layout.addLayout(title_box)
+
+        # Mini Toolbar
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
+
+        # Search filter
+        edit_filter = QLineEdit()
+        filter_icon = QgsApplication.getThemeIcon("mActionFilter.svg")
+        if not filter_icon.isNull():
+            edit_filter.addAction(filter_icon, QLineEdit.LeadingPosition)
+        edit_filter.setPlaceholderText("Filter rows...")
+        edit_filter.setClearButtonEnabled(True)
+        edit_filter.setMinimumWidth(110)
+        edit_filter.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        edit_filter.setStyleSheet(f"""
+            QLineEdit {{
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 4px 8px;
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                font-size: 11px;
+            }}
+            QLineEdit:focus {{
+                border-color: {colors['border_focus']};
+            }}
+        """)
+        toolbar.addWidget(edit_filter, stretch=1)
+
+        # Select All / None toggle
+        btn_select_all = QPushButton("Select All")
+        sel_icon = QgsApplication.getThemeIcon("mActionSelectAll.svg")
+        if not sel_icon.isNull():
+            btn_select_all.setIcon(sel_icon)
+        btn_select_all.setToolTip("Toggle select all or none of visible rows")
+        btn_select_all.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        btn_select_all.setMinimumWidth(98)
+        btn_select_all.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+                font-weight: 600;
+                padding: 5px 10px;
+                border-radius: 4px;
+                border: 1px solid {colors['border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+        """)
+        toolbar.addWidget(btn_select_all)
+
+        # Actions Normal Dropdown (placed to the right of Select All)
+        combo_actions = QComboBox()
+        combo_actions.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo_actions.setMinimumContentsLength(8)
+        combo_actions.setMaximumWidth(210)
+        combo_actions.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        if combo_actions.view():
+            combo_actions.view().setMinimumWidth(420)
+        dropdown_icon = QgsApplication.getThemeIcon("mActionOptions.svg")
+        if not dropdown_icon.isNull():
+            combo_actions.addItem(dropdown_icon, "Actions")
+        else:
+            combo_actions.addItem("Actions")
+        combo_actions.setItemData(0, "", Qt.UserRole)
+
+        rule_suggested_fixes = resolve_suggested_fixes(rule.get("suggested_fixes") if rule else None)
+
+        concat_ic = QgsApplication.getThemeIcon("mActionCalculateField.svg")
+        del_icon_menu = QgsApplication.getThemeIcon("mActionDeleteSelected.svg")
+        geom_ic = QgsApplication.getThemeIcon("mActionCapturePoint.svg")
+        dup_ic = QgsApplication.getThemeIcon("mActionDeleteSelected.svg")
+        concat_bsn_ic = QgsApplication.getThemeIcon("mActionCalculateField.svg")
+        copy_geom_ic = QgsApplication.getThemeIcon("mActionEditCopy.svg")
+        update_coord_ic = QgsApplication.getThemeIcon("mActionCalculateField.svg")
+        update_geom_ic = QgsApplication.getThemeIcon("mActionMoveFeaturePoint.svg")
+        if update_geom_ic.isNull():
+            update_geom_ic = QgsApplication.getThemeIcon("mActionCapturePoint.svg")
+
+        actions_catalog = [
+            ("concatenate_ea_geocode", "Concatenate the ea_geocode", concat_ic),
+            ("delete_selected_features", "Delete selected features", del_icon_menu),
+            ("generate_point_geometry", "Generate point geometry", geom_ic),
+            ("deduplicate_features", "Delete duplicate features (retain one)", dup_ic),
+            ("concatenate_bsn_geoid", "Concatenate the bsn_geoid", concat_bsn_ic),
+            ("copy_geometry_to_coordinates", "Copy the geometry and paste it into the longitude and latitude columns", copy_geom_ic),
+            ("update_datafiles_coordinates", "Update Datafile's Coordinates", update_coord_ic),
+            ("update_point_geometry", "Update point geometry using sf_longitude and sf_latitude", update_geom_ic),
+            ("update_values_by_expression", "Update Values by Expression", update_coord_ic),
+            ("add_justification", "Add Justification", copy_geom_ic),
+        ]
+
+        suggested_entries = []
+        other_entries = []
+        catalog_map = {aid: (aid, label, ic) for aid, label, ic in actions_catalog}
+        for s_id in rule_suggested_fixes:
+            if s_id in catalog_map:
+                suggested_entries.append(catalog_map[s_id])
+        for aid, label, ic in actions_catalog:
+            if aid not in rule_suggested_fixes:
+                other_entries.append((aid, label, ic))
+
+        sug_bg = QColor("#1C3B2B" if self.is_dark else "#ECFDF5")
+        sug_fg = QColor("#4ADE80" if self.is_dark else "#065F46")
+        sug_font = QFont(combo_actions.font())
+        sug_font.setBold(True)
+
+        for act_id, label, ic in suggested_entries:
+            display_label = f"(Suggested) {label}"
+            if ic and not ic.isNull():
+                combo_actions.addItem(ic, display_label)
+            else:
+                combo_actions.addItem(display_label)
+            row_i = combo_actions.count() - 1
+            combo_actions.setItemData(row_i, act_id, Qt.UserRole)
+            combo_actions.setItemData(row_i, QBrush(sug_bg), Qt.BackgroundRole)
+            combo_actions.setItemData(row_i, QBrush(sug_fg), Qt.ForegroundRole)
+            combo_actions.setItemData(row_i, sug_font, Qt.FontRole)
+            combo_actions.setItemData(row_i, f"Suggested fix action for '{val_id}': {label}", Qt.ToolTipRole)
+
+        if suggested_entries and other_entries:
+            combo_actions.insertSeparator(combo_actions.count())
+
+        for act_id, label, ic in other_entries:
+            if ic and not ic.isNull():
+                combo_actions.addItem(ic, label)
+            else:
+                combo_actions.addItem(label)
+            row_i = combo_actions.count() - 1
+            combo_actions.setItemData(row_i, act_id, Qt.UserRole)
+
+        combo_actions.setCursor(Qt.PointingHandCursor)
+        if suggested_entries:
+            sug_names = ", ".join(lbl for _, lbl, _ in suggested_entries)
+            combo_actions.setToolTip(f"Suggested for this check: {sug_names}")
+        else:
+            combo_actions.setToolTip("Select an action to execute for checked features")
+
+        arrow_icon_name = "arrow_down_dark.svg" if self.is_dark else "arrow_down.svg"
+        arrow_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "icons", arrow_icon_name)
+        ).replace("\\", "/")
+
+        combo_actions.setStyleSheet(f"""
+            QComboBox {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+                font-weight: 600;
+                padding: 5px 24px 5px 8px;
+                border-radius: 4px;
+                border: 1px solid {colors['border']};
+                font-size: 11px;
+                min-height: 18px;
+                min-width: 200px;
+                max-width: 250px;
+            }}
+            QComboBox:hover {{
+                background-color: {colors['surface_hover']};
+                border-color: {colors['border_focus']};
+                color: {colors['title']};
+            }}
+            QComboBox:focus {{
+                border-color: {colors['border_focus']};
+            }}
+            QComboBox::drop-down {{
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 20px;
+                border-left: 1px solid {colors['border']};
+                border-top-right-radius: 4px;
+                border-bottom-right-radius: 4px;
+                background-color: {colors['surface_elevated']};
+            }}
+            QComboBox::drop-down:hover {{
+                background-color: {colors['surface_hover']};
+            }}
+            QComboBox::down-arrow {{
+                image: url('{arrow_path}');
+                width: 9px;
+                height: 9px;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 4px 0px;
+                font-size: 11px;
+                selection-background-color: {colors['selected_item_bg']};
+                selection-color: {colors['selected_item_text']};
+            }}
+            QComboBox QAbstractItemView::item {{
+                padding: 6px 12px;
+                min-height: 22px;
+            }}
+        """)
+
+        # Update Selected Button (placed to the right of the Action dropdown button)
+        btn_update_selected = QPushButton("Apply Fix Action")
+        apply_icon = QgsApplication.getThemeIcon("mActionApply.svg")
+        if not apply_icon.isNull():
+            btn_update_selected.setIcon(apply_icon)
+        else:
+            calc_icon = QgsApplication.getThemeIcon("mActionCalculateField.svg")
+            if not calc_icon.isNull():
+                btn_update_selected.setIcon(calc_icon)
+        btn_update_selected.setCursor(Qt.PointingHandCursor)
+        btn_update_selected.setToolTip("Execute the selected action from the dropdown on all checked features")
+        btn_update_selected.setEnabled(False)
+        btn_update_selected.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        btn_update_selected.setMinimumWidth(138)
+        btn_update_selected.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                font-weight: bold;
+                padding: 5px 10px;
+                border-radius: 4px;
+                border: 1px solid {colors['accent_light_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
+
+        def _on_trigger_update_selected():
+            if not is_valid_qobject(self):
+                return
+            checked_count = sum(
+                1 for r in range(table.rowCount())
+                if table.item(r, 0) and table.item(r, 0).checkState() == Qt.Checked
+            )
+            sel_count = (
+                len(set(i.row() for i in table.selectionModel().selectedRows()))
+                if hasattr(table, "selectionModel") and table.selectionModel()
+                else 0
+            )
+            idx = combo_actions.currentIndex()
+            act_id = str(combo_actions.itemData(idx, Qt.UserRole) or "").strip()
+            act_text = combo_actions.itemText(idx).lower()
+            if checked_count == 0 and sel_count == 0:
+                if act_id == "deduplicate_features" or "duplicate" in act_text:
+                    reply = QMessageBox.question(
+                        self,
+                        "Check All Records for Duplicates?",
+                        "No rows are ticked.\n\n"
+                        "Do you want to check all records in this tab for duplicates?",
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.Yes,
+                    )
+                    if reply != QMessageBox.Yes:
+                        return
+                    self._on_deduplicate_features(
+                        val_id, layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected, process_all=True
+                    )
+                    return
+
+                QMessageBox.information(
+                    self,
+                    "Nothing Selected",
+                    "Please tick the box of at least one row before clicking Apply Fix Action."
+                )
+                return
+
+            if act_id == "concatenate_ea_geocode" or "ea_geocode" in act_text:
+                self._on_concatenate_ea_geocode(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "delete_selected_features" or ("delete" in act_text and "duplicate" not in act_text):
+                self._delete_selected_features(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "generate_point_geometry" or "generate point" in act_text:
+                self._on_generate_point_geometry(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "deduplicate_features" or "duplicate" in act_text:
+                self._on_deduplicate_features(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "concatenate_bsn_geoid" or "bsn_geoid" in act_text or "bsn" in act_text:
+                self._on_concatenate_bsn_geoid(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "copy_geometry_to_coordinates" or ("copy" in act_text and ("geometry" in act_text or "longitude" in act_text or "latitude" in act_text)):
+                self._on_copy_geometry_to_coordinates(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "update_datafiles_coordinates" or ("update" in act_text and "datafile" in act_text):
+                self._on_update_datafile_coordinates(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "update_point_geometry" or ("update" in act_text and ("geometry" in act_text or "sf_longitude" in act_text)):
+                self._on_update_point_geometry(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "update_values_by_expression" or ("expression" in act_text):
+                self._on_update_values_by_expression(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            elif act_id == "add_justification" or ("justification" in act_text):
+                self._on_add_justification(
+                    layer, table, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "Choose an Action",
+                    "Please choose an action from the Actions dropdown first."
+                )
+
+        btn_update_selected.clicked.connect(_on_trigger_update_selected)
+
+        def _on_combo_actions_changed(idx: int):
+            if not is_valid_qobject(self) or not is_valid_qobject(table):
+                return
+            act_id = str(combo_actions.itemData(idx, Qt.UserRole) or "").strip()
+            action_text = combo_actions.itemText(idx).lower()
+            if idx > 0 and combo_actions.itemText(idx):
+                combo_actions.setToolTip(combo_actions.itemText(idx))
+            if act_id == "deduplicate_features" or "duplicate" in action_text:
+                # Automatically select/check all features in the tab
+                table.setProperty("is_populating", True)
+                visible_count = 0
+                for r in range(table.rowCount()):
+                    if not table.isRowHidden(r):
+                        it = table.item(r, 0)
+                        if it:
+                            it.setCheckState(Qt.Checked)
+                            visible_count += 1
+                table.setProperty("is_populating", False)
+                table.selectAll()
+                btn_update_selected.setText(f"Apply Fix Action ({visible_count})" if visible_count > 0 else "Apply Fix Action")
+                btn_update_selected.setEnabled(visible_count > 0)
+                if btn_select_all:
+                    btn_select_all.setText("Select None")
+                    toggle_ic = QgsApplication.getThemeIcon("mActionDeselectAll.svg")
+                    if not toggle_ic.isNull():
+                        btn_select_all.setIcon(toggle_ic)
+            else:
+                checked_count = sum(
+                    1 for r in range(table.rowCount())
+                    if not table.isRowHidden(r) and table.item(r, 0) and table.item(r, 0).checkState() == Qt.Checked
+                )
+                sel_count = (
+                    len(set(i.row() for i in table.selectionModel().selectedRows() if not table.isRowHidden(i.row())))
+                    if hasattr(table, "selectionModel") and table.selectionModel()
+                    else 0
+                )
+                active_sel_count = checked_count if checked_count > 0 else sel_count
+                btn_update_selected.setText(f"Apply Fix Action ({active_sel_count})" if active_sel_count > 0 else "Apply Fix Action")
+                btn_update_selected.setEnabled(active_sel_count > 0 and bool(act_id or idx > 0))
+
+        combo_actions.currentIndexChanged.connect(_on_combo_actions_changed)
+        combo_actions.activated.connect(_on_combo_actions_changed)
+
+        toolbar.addWidget(combo_actions)
+        toolbar.addWidget(btn_update_selected)
+
+        is_dirty = self._has_unsaved_changes()
+
+        # Contextual Discard Changes (hidden when clean, shown beside Save Changes when dirty)
+        btn_discard_changes = QPushButton("Discard")
+        btn_discard_changes.setObjectName("btnDiscardChanges")
+        discard_icon = QgsApplication.getThemeIcon("mActionUndo.svg")
+        if not discard_icon.isNull():
+            btn_discard_changes.setIcon(discard_icon)
+        btn_discard_changes.setToolTip("Discard all unsaved edits and restore records to their last saved state")
+        btn_discard_changes.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        btn_discard_changes.setMinimumWidth(88)
+        btn_discard_changes.setVisible(is_dirty)
+        btn_discard_changes.setEnabled(is_dirty)
+        btn_discard_changes.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['danger_bg']};
+                color: {colors['danger_text']};
+                font-weight: bold;
+                padding: 5px 10px;
+                border-radius: 4px;
+                border: 1px solid {colors['danger_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['danger_hover']};
+                color: {colors['danger_active_text']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
+        btn_discard_changes.clicked.connect(lambda checked=False, v=val_id: self._prompt_discard_confirmation(v))
+        toolbar.addWidget(btn_discard_changes)
+
+        # Save Layer Changes
+        btn_save_changes = QPushButton("Save Changes")
+        btn_save_changes.setObjectName("btnSaveChanges")
+        save_icon = QgsApplication.getThemeIcon("mActionSaveEdits.svg")
+        if not save_icon.isNull():
+            btn_save_changes.setIcon(save_icon)
+        btn_save_changes.setToolTip(
+            "Commit edits on GeoJSON and Form 2 data to disk and re-run check (Ctrl+S)"
+            if is_dirty
+            else "No unsaved changes to save"
+        )
+        btn_save_changes.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        btn_save_changes.setMinimumWidth(125)
+        btn_save_changes.setEnabled(is_dirty)
+        btn_save_changes.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                font-weight: bold;
+                padding: 5px 12px;
+                border-radius: 4px;
+                border: 1px solid {colors['accent_light_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
+        btn_save_changes.clicked.connect(lambda checked=False, v=val_id: self._prompt_save_confirmation(v))
+        toolbar.addWidget(btn_save_changes)
+
+        layout.addLayout(toolbar)
+
+        # Feature Table
+        table = QTableWidget()
+        enable_shift_scroll(table)
+
+        # Target Field Hint Bar with Quick Focus Chips
+        if target_cols:
+            hint_bar = QHBoxLayout()
+            hint_bar.setContentsMargins(2, 0, 2, 2)
+            hint_bar.setSpacing(6)
+
+            lbl_hint = QLabel("<b>Target Field(s) to Review/Edit:</b>")
+            lbl_hint.setStyleSheet(f"font-size: 11px; color: {colors['target_badge_text']};")
+            hint_bar.addWidget(lbl_hint)
+
+            for t_col in target_cols:
+                btn_chip = QPushButton(t_col)
+                pin_icon = QgsApplication.getThemeIcon("mActionHighlightFeature.svg")
+                if not pin_icon.isNull():
+                    btn_chip.setIcon(pin_icon)
+                    btn_chip.setIconSize(QSize(12, 12))
+                btn_chip.setCursor(Qt.PointingHandCursor)
+                btn_chip.setToolTip(f"Click to scroll directly to '{t_col}' column")
+                btn_chip.setStyleSheet(f"""
+                    QPushButton {{
+                        background-color: {colors['target_badge_bg']};
+                        color: {colors['target_badge_text']};
+                        border: 1px solid {colors['target_badge_border']};
+                        border-radius: 10px;
+                        padding: 2px 8px;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                    }}
+                    QPushButton:hover {{
+                        background-color: {colors['accent_hover']};
+                        color: #FFFFFF;
+                        border-color: {colors['accent_hover']};
+                    }}
+                """)
+                btn_chip.clicked.connect(lambda checked=False, c=t_col: self._scroll_to_column(table, c, field_names))
+                hint_bar.addWidget(btn_chip)
+
+            hint_bar.addStretch()
+            layout.addLayout(hint_bar)
+
+        # Ensure sf_status exists on layer if building point geojson status is present
+        if layer and layer.isValid():
+            has_status_field = any(f.name().lower() in ("status", "sf_status") for f in layer.fields())
+            if not has_status_field:
+                try:
+                    layer.dataProvider().addAttributes([QgsField("sf_status", QVariant.String)])
+                    layer.updateFields()
+                except Exception:
+                    pass
+
+        headers = [""] + [fn for fn in field_names] + ["Action"]
+        action_col = len(headers) - 1
+        table.setColumnCount(len(headers))
+        table.setHorizontalHeaderLabels(headers)
+
+        h_item0 = table.horizontalHeaderItem(0)
+        if h_item0:
+            sel_icon = QgsApplication.getThemeIcon("mActionSelectAll.svg")
+            if not sel_icon.isNull():
+                h_item0.setIcon(sel_icon)
+            h_item0.setToolTip("Select / Deselect All")
+
+        for c_idx, fn in enumerate(field_names):
+            if fn in target_cols:
+                h_item = table.horizontalHeaderItem(c_idx + 1)
+                if h_item:
+                    pin_icon = QgsApplication.getThemeIcon("mActionHighlightFeature.svg")
+                    if not pin_icon.isNull():
+                        h_item.setIcon(pin_icon)
+                    h_item.setToolTip(f"Target column for validation check '{val_id}' (review/edit this field)")
+                    h_item.setForeground(QColor(colors["target_badge_text"]))
+
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(True)
+        table.verticalHeader().setCursor(Qt.PointingHandCursor)
+        table.verticalHeader().setToolTip("Click row number to select row, toggle checkbox, and zoom to feature")
+
+        table.setColumnWidth(0, 38)
+        table.setColumnWidth(action_col, 80)
+        table.setColumnHidden(action_col, True)
+
+        table.setProperty("is_populating", True)
+
+        if layer and layer.isValid():
+            features = list(layer.getFeatures())
+
+            # mv_2027_hp_4b_1101_longitude__duplicate uses native:joinbynearest (NEIGHBORS: 10), which
+            # emits one row per nearby neighbor. Keep only the first row per sf_fid so each
+            # Building Point feature appears once in the table.
+            if str(val_id).strip().lower() in ("mv_2027_hp_4b_1101_longitude__duplicate", "mv_2027_hp_4a_longitude__duplicate"):
+                _dedup_lmap = {f.name().lower(): f.name() for f in layer.fields()}
+                _dedup_fid_col = _dedup_lmap.get("sf_fid") or _dedup_lmap.get("fid")
+                _dedup_uuid_col = _dedup_lmap.get("sf_map_uuid") or _dedup_lmap.get("map_uuid")
+                if _dedup_fid_col:
+                    _seen_dedup_keys = set()
+                    _unique_features = []
+                    for _f in features:
+                        _fv = _f[_dedup_fid_col]
+                        if _fv is None or _fv == NULL or str(_fv).strip().lower() in ("", "null", "none"):
+                            _uv = _f[_dedup_uuid_col] if _dedup_uuid_col else None
+                            if _uv is None or _uv == NULL or str(_uv).strip().lower() in ("", "null", "none"):
+                                # No sf_fid or map_uuid to identify the feature: keep the row as-is
+                                _unique_features.append(_f)
+                                continue
+                            _key = f"uuid_{str(_uv).strip().lower()}"
+                        else:
+                            _key = f"fid_{str(_fv).strip()}"
+                        if _key in _seen_dedup_keys:
+                            continue
+                        _seen_dedup_keys.add(_key)
+                        _unique_features.append(_f)
+                    features = _unique_features
+
+            table.setRowCount(len(features))
+            table.setSortingEnabled(False)
+
+            field_names_lower = {f.name().lower(): f.name() for f in layer.fields()}
+            sf_fid_col = field_names_lower.get("sf_fid") or field_names_lower.get("fid")
+            df_fid_col = field_names_lower.get("df_fid")
+            fid_col = sf_fid_col or df_fid_col
+
+            sf_uuid_col = field_names_lower.get("sf_map_uuid") or field_names_lower.get("sf_mapid")
+            df_uuid_col = field_names_lower.get("df_map_uuid") or field_names_lower.get("df_mapid")
+            uuid_col = sf_uuid_col or field_names_lower.get("map_uuid") or field_names_lower.get("mapid") or df_uuid_col or field_names_lower.get("uuid")
+
+            def _is_empty(v):
+                if v is None or v == NULL:
+                    return True
+                s = str(v).strip()
+                return not s or s.lower() in ("null", "none")
+
+            for row_idx, feat in enumerate(features):
+                err_fid = feat.id()
+                # Resolve source IDs for GeoJSON (sf_) and Form 2 JSON (df_)
+                raw_fid = feat[fid_col] if fid_col else None
+                source_fid = raw_fid if (fid_col and not _is_empty(raw_fid)) else feat.id()
+                raw_sf_fid = feat[sf_fid_col] if sf_fid_col else None
+                sf_fid_val = raw_sf_fid if (sf_fid_col and not _is_empty(raw_sf_fid)) else None
+                raw_df_fid = feat[df_fid_col] if df_fid_col else None
+                df_fid_val = raw_df_fid if (df_fid_col and not _is_empty(raw_df_fid)) else None
+
+                sf_uuid_val = feat[sf_uuid_col] if sf_uuid_col else None
+                sf_uuid_str = str(sf_uuid_val).strip() if (sf_uuid_val is not None and not _is_empty(sf_uuid_val)) else ""
+                df_uuid_val = feat[df_uuid_col] if df_uuid_col else None
+                df_uuid_str = str(df_uuid_val).strip() if (df_uuid_val is not None and not _is_empty(df_uuid_val)) else ""
+                uuid_val = feat[uuid_col] if uuid_col else None
+                uuid_str = str(uuid_val).strip() if (uuid_val is not None and not _is_empty(uuid_val)) else ""
+                if not uuid_str:
+                    uuid_str = df_uuid_str or sf_uuid_str or ""
+
+                # Column 0: Checkbox
+                chk_item = QTableWidgetItem()
+                chk_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
+                chk_item.setCheckState(Qt.Unchecked)
+                chk_item.setData(Qt.UserRole, source_fid)
+                chk_item.setData(Qt.UserRole + 1, uuid_str)
+                chk_item.setData(Qt.UserRole + 3, err_fid)
+                chk_item.setData(Qt.UserRole + 4, df_fid_val)
+                chk_item.setData(Qt.UserRole + 5, df_uuid_str)
+                chk_item.setData(Qt.UserRole + 6, sf_fid_val)
+                chk_item.setData(Qt.UserRole + 7, sf_uuid_str)
+                table.setItem(row_idx, 0, chk_item)
+
+                # Attribute Data Columns (1 to len(field_names))
+                is_row_deleted = False
+                for col_idx, fname in enumerate(field_names):
+                    val = feat[fname]
+                    val_str = "" if val is None else str(val)
+                    fn_lower = fname.lower()
+                    if fn_lower in ("sf_fid", "df_fid"):
+                        item = FeatureTableWidgetItem(val_str)
+                    else:
+                        item = QTableWidgetItem(val_str)
+                    if (fn_lower in ("status", "sf_status") and val_str.strip().lower() == "deleted") or (
+                        fn_lower in ("is_deleted", "sf_is_deleted") and (val is True or val_str.strip().lower() in ("true", "1", "deleted"))
+                    ):
+                        is_row_deleted = True
+                        self._style_table_cell(item, "deleted")
+                    elif fn_lower in ("fid", "sf_fid", "df_fid", "ref_fid"):
+                        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                        item.setToolTip("Record FID (read-only primary key anchor)")
+                        if fname in target_cols:
+                            self._style_table_cell(item, "target")
+                    elif fn_lower.startswith("ref_"):
+                        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                        item.setToolTip("Reference dataset attribute (read-only)")
+                        if fname in target_cols:
+                            self._style_table_cell(item, "target")
+                    elif fn_lower in ("x_geometry", "y_geometry", "distance_m"):
+                        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                        item.setToolTip("Derived geometry value (read-only)")
+                        if fname in target_cols:
+                            self._style_table_cell(item, "target")
+                    else:
+                        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable)
+                        if fname in target_cols:
+                            self._style_table_cell(item, "target")
+                            item.setToolTip(f"Target field for '{val_id}' — review or edit this value")
+                    item.setData(Qt.UserRole, source_fid)
+                    item.setData(Qt.UserRole + 1, uuid_str)
+                    item.setData(Qt.UserRole + 2, fname)
+                    item.setData(Qt.UserRole + 3, err_fid)
+                    item.setData(Qt.UserRole + 4, df_fid_val)
+                    item.setData(Qt.UserRole + 5, df_uuid_str)
+                    item.setData(Qt.UserRole + 6, sf_fid_val)
+                    item.setData(Qt.UserRole + 7, sf_uuid_str)
+                    item.setData(Qt.UserRole + 20, val_str)
+                    table.setItem(row_idx, col_idx + 1, item)
+
+                # Column Action: Edit button only (commented out until a dedicated workflow is defined)
+                # action_widget = QWidget()
+                # action_layout = QHBoxLayout(action_widget)
+                # action_layout.setContentsMargins(4, 2, 4, 2)
+                # action_layout.setSpacing(4)
+                # action_layout.setAlignment(Qt.AlignCenter)
+                #
+                # btn_row_edit = QPushButton("Edit")
+                # btn_row_edit.setToolTip(f"Open Navigation Review Dock / Feature Form for feature #{row_idx + 1}")
+                # self._style_row_edit_button(btn_row_edit)
+                # btn_row_edit.clicked.connect(
+                #     lambda checked=False, s_id=source_fid, u=uuid_str, df_u=df_uuid_str, sf_u=sf_uuid_str: self._launch_review_dock(
+                #         val_id, check_name, layer, target_fid=s_id, target_uuid=u or df_u or sf_u
+                #     )
+                # )
+                # action_layout.addWidget(btn_row_edit)
+                #
+                # table.setCellWidget(row_idx, action_col, action_widget)
+
+            table.setSortingEnabled(True)
+            if (
+                field_names
+                and field_names[0].lower() in ("df_fid", "sf_fid")
+                and "duplicate" not in str(val_id).lower()
+            ):
+                table.sortItems(1, Qt.AscendingOrder)
+
+        table.setProperty("is_populating", False)
+
+        # Wire Signals
+        table.itemChanged.connect(
+            lambda item: self._on_table_item_changed(
+                val_id, layer, table, item, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+            )
+        )
+        table.itemClicked.connect(
+            lambda item: self._on_table_row_clicked(
+                layer, table, item.row(), col=item.column(), combo_actions=combo_actions, btn_update_selected=btn_update_selected
+            )
+        )
+        table.verticalHeader().sectionClicked.connect(
+            lambda row: self._on_vertical_header_section_clicked(
+                layer, table, row, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+            )
+        )
+        table.horizontalHeader().sectionClicked.connect(
+            lambda col: self._toggle_select_all(
+                table, btn_select_all, val_id=val_id, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+            ) if col == 0 else None
+        )
+        btn_select_all.clicked.connect(
+            lambda: self._toggle_select_all(
+                table, btn_select_all, val_id=val_id, combo_actions=combo_actions, btn_update_selected=btn_update_selected
+            )
+        )
+        edit_filter.textChanged.connect(
+            lambda text: self._filter_feature_table(table, text)
+        )
+
+        layout.addWidget(table, stretch=1)
+
+        # Keep table anchored at Column 0 so row checkboxes and primary IDs are immediately visible
+        if hasattr(table, "horizontalScrollBar") and table.horizontalScrollBar():
+            QTimer.singleShot(50, lambda: table.horizontalScrollBar().setValue(0) if is_valid_qobject(self) and is_valid_qobject(table) else None)
+
+        return tab
 
     # -----------------------------------------------------------------------
     # Process: Table In-Place Cell Editing & Feature Lookup
     # -----------------------------------------------------------------------
+    def _on_table_item_changed(
+        self,
+        val_id: str,
+        layer: QgsVectorLayer,
+        table: QTableWidget,
+        item: QTableWidgetItem,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+    ):
+        """Handle checkbox toggles and direct cell value editing."""
+        if hasattr(table, "property") and table.property("is_populating"):
+            return
 
+        col = item.column()
+        row = item.row()
+
+        # Case 1: Checkbox toggled in Column 0
+        if col == 0:
+            checked_count = sum(
+                1 for r in range(table.rowCount())
+                if table.item(r, 0) and table.item(r, 0).checkState() == Qt.Checked
+            )
+            if combo_actions:
+                combo_actions.setItemText(0, "Actions")
+            elif btn_actions:
+                btn_actions.setText("Actions ▾")
+            if btn_update_selected:
+                is_dedup_selected = bool(
+                    combo_actions and str(combo_actions.currentData(Qt.UserRole) or "") == "deduplicate_features"
+                )
+                btn_update_selected.setText(f"Apply Fix Action ({checked_count})" if checked_count > 0 else "Apply Fix Action")
+                btn_update_selected.setEnabled(checked_count > 0 or is_dedup_selected)
+            return
+
+        # Case 2: Action column
+        if col >= table.columnCount() - 1:
+            return
+
+        # Case 3: Data attribute cell edited in-place
+        field_name = item.data(Qt.UserRole + 2)
+        if not field_name:
+            h_it = table.horizontalHeaderItem(col)
+            field_name = h_it.text().strip() if h_it else ""
+            if field_name:
+                item.setData(Qt.UserRole + 2, field_name)
+
+        if not field_name:
+            return
+
+        fn_lower = str(field_name).strip().lower()
+        if fn_lower in ("fid", "sf_fid", "df_fid", "ref_fid", "x_geometry", "y_geometry", "distance_m", "action", "") or fn_lower.startswith("ref_"):
+            return
+
+        chk_item = table.item(row, 0)
+        target_fid = item.data(Qt.UserRole) if item.data(Qt.UserRole) is not None else (chk_item.data(Qt.UserRole) if chk_item else None)
+        orig_map_uuid = item.data(Qt.UserRole + 1) or (chk_item.data(Qt.UserRole + 1) if chk_item else None)
+        err_fid = item.data(Qt.UserRole + 3) if item.data(Qt.UserRole + 3) is not None else (chk_item.data(Qt.UserRole + 3) if chk_item else None)
+        df_fid = item.data(Qt.UserRole + 4) if item.data(Qt.UserRole + 4) is not None else (chk_item.data(Qt.UserRole + 4) if chk_item else None)
+        orig_df_uuid = item.data(Qt.UserRole + 5) or (chk_item.data(Qt.UserRole + 5) if chk_item else None)
+        raw_sf_fid = next(
+            (
+                v for v in (
+                    item.data(Qt.UserRole + 6),
+                    chk_item.data(Qt.UserRole + 6) if chk_item else None,
+                )
+                if v is not None and str(v).strip() not in ("", "NULL", "None")
+            ),
+            None,
+        )
+        sf_fid = (
+            raw_sf_fid
+            if raw_sf_fid is not None
+            else (
+                target_fid
+                if (df_fid is None or str(df_fid).strip() in ("", "NULL", "None")) and target_fid != err_fid
+                else None
+            )
+        )
+        orig_sf_uuid = item.data(Qt.UserRole + 7) or (chk_item.data(Qt.UserRole + 7) if chk_item else None) or orig_map_uuid
+
+        new_val_str = item.text().strip()
+        is_del_field = fn_lower in ("is_deleted", "sf_is_deleted")
+
+        # Handle boolean is_deleted editing: parse any input gracefully
+        if is_del_field:
+            raw_clean = new_val_str.lower()
+            is_del = raw_clean in ("true", "1", "t", "yes", "y", "deleted")
+            normalized_str = "true" if is_del else "false"
+            bool_to_save = is_del
+
+            # Normalize the text in the cell if user typed something else (e.g. "yes", "T", "random text")
+            if item.text() != normalized_str:
+                table.setProperty("is_populating", True)
+                try:
+                    item.setText(normalized_str)
+                finally:
+                    table.setProperty("is_populating", False)
+
+            # Style the cell based on deletion state
+            self._style_table_cell(item, "deleted" if is_del else "normal")
+
+            # Update row action button if present
+            act_w = table.cellWidget(row, table.columnCount() - 1)
+            if act_w:
+                for child in act_w.findChildren(QPushButton):
+                    if child.text() in ("Delete", "Deleted"):
+                        child.setText("Deleted" if is_del else "Delete")
+                        self._style_row_delete_button(child, is_deleted=is_del)
+
+            # 1. Update in results memory layer
+            if layer and layer.isValid():
+                f_idx = layer.fields().indexOf(field_name)
+                if f_idx != -1:
+                    if not layer.isEditable():
+                        layer.startEditing()
+                    f_type = layer.fields().at(f_idx).type()
+                    val_to_set_layer = bool_to_save if f_type == QVariant.Bool else normalized_str
+                    layer.changeAttributeValue(err_fid if err_fid is not None else target_fid, f_idx, val_to_set_layer)
+
+            # 2. Update main building points layer
+            main_layer = self._get_or_load_main_building_layer()
+            if main_layer and main_layer.isValid():
+                main_feat = self._find_main_feature(main_layer, fid=sf_fid, map_uuid=orig_sf_uuid or orig_map_uuid)
+                if main_feat:
+                    target_m_name = (
+                        field_name[3:]
+                        if (field_name.startswith("sf_") and field_name not in [f.name() for f in main_layer.fields()])
+                        else field_name
+                    )
+                    m_idx = main_layer.fields().indexOf(target_m_name)
+                    if m_idx != -1:
+                        if not main_layer.isEditable():
+                            main_layer.startEditing()
+                        m_type = main_layer.fields().at(m_idx).type()
+                        val_to_set_main = bool_to_save if m_type == QVariant.Bool else normalized_str
+                        main_layer.changeAttributeValue(main_feat.id(), m_idx, val_to_set_main)
+
+            getattr(self, "_mark_unsaved_table_edit", lambda: None)()
+            self.lbl_footer_status.setText(
+                f"Set '{field_name}' = '{normalized_str}' ({'deleted' if is_del else 'active'}) for feature FID #{sf_fid} (Press Ctrl+S to save)"
+            )
+            return
+
+        # 1. Update in results memory layer
+        if layer and layer.isValid():
+            f_idx = layer.fields().indexOf(field_name)
+            if f_idx != -1:
+                if not layer.isEditable():
+                    layer.startEditing()
+                layer.changeAttributeValue(err_fid if err_fid is not None else target_fid, f_idx, new_val_str)
+
+        # Check if this column is a UUID/mapid column
+        UUID_FIELD_NAMES = ("map_uuid", "mapid", "sf_map_uuid", "df_map_uuid", "df_mapid", "sf_mapid", "uuid")
+        is_uuid_edit = fn_lower in UUID_FIELD_NAMES
+
+        applied_to_form2 = False
+        applied_to_main = False
+
+        # 2. Update Form 2 layer and buffer for disk save if it's a df_ column OR a uuid edit
+        if fn_lower.startswith("df_") or is_uuid_edit:
+            clean_prop = field_name[3:] if fn_lower.startswith("df_") else field_name
+            form2_layer = self._get_or_load_form2_layer()
+            if form2_layer and form2_layer.isValid():
+                form2_feat = self._find_form2_feature(
+                    form2_layer, fid=df_fid, map_uuid=orig_df_uuid or orig_map_uuid
+                )
+                if form2_feat:
+                    target_f_name = None
+                    if is_uuid_edit:
+                        for cand in ("mapid", "df_mapid", "map_uuid", "df_map_uuid", "uuid"):
+                            idx = form2_layer.fields().lookupField(cand)
+                            if idx != -1:
+                                target_f_name = form2_layer.fields().at(idx).name()
+                                break
+                    if not target_f_name:
+                        for cand in (clean_prop, field_name, f"df_{clean_prop}"):
+                            idx = form2_layer.fields().lookupField(cand)
+                            if idx != -1:
+                                target_f_name = form2_layer.fields().at(idx).name()
+                                break
+                    if target_f_name:
+                        f_idx = form2_layer.fields().indexOf(target_f_name)
+                        if f_idx != -1:
+                            if not form2_layer.isEditable():
+                                form2_layer.startEditing()
+                            form2_layer.changeAttributeValue(form2_feat.id(), f_idx, new_val_str)
+                            applied_to_form2 = True
+
+            # Always anchor pending edits by original disk uuid/fid so disk save matches record correctly
+            disk_uuid = orig_df_uuid or orig_map_uuid
+            rec_k = f"fid_{df_fid}" if df_fid is not None else f"uuid_{disk_uuid}"
+            if rec_k not in self._pending_json_edits:
+                self._pending_json_edits[rec_k] = {
+                    "df_fid": df_fid,
+                    "uuid": disk_uuid,
+                    "props": {},
+                }
+            if is_uuid_edit:
+                # Store under all common key aliases so both CSV (mapid) and GeoJSON/JSON (map_uuid) match
+                self._pending_json_edits[rec_k]["props"]["map_uuid"] = new_val_str
+                self._pending_json_edits[rec_k]["props"]["mapid"] = new_val_str
+                self._pending_json_edits[rec_k]["props"]["df_map_uuid"] = new_val_str
+                self._pending_json_edits[rec_k]["props"]["df_mapid"] = new_val_str
+            else:
+                self._pending_json_edits[rec_k]["props"][clean_prop] = new_val_str
+
+            if is_uuid_edit or fn_lower in ("df_map_uuid", "df_mapid"):
+                item.setData(Qt.UserRole + 5, new_val_str)
+                if chk_item:
+                    chk_item.setData(Qt.UserRole + 5, new_val_str)
+
+            if not is_uuid_edit:
+                self.lbl_footer_status.setText(f"Updated '{clean_prop}' = '{new_val_str}' for Form 2 record (Press Ctrl+S to save)")
+
+        # 3. Update main building points layer in memory if it's an sf_ / unprefixed column OR a uuid edit
+        if (not fn_lower.startswith("df_")) or is_uuid_edit:
+            main_layer = self._get_or_load_main_building_layer()
+            if main_layer and main_layer.isValid():
+                main_feat = self._find_main_feature(
+                    main_layer,
+                    fid=sf_fid,
+                    map_uuid=orig_sf_uuid or orig_map_uuid or orig_df_uuid,
+                    is_editing_uuid=is_uuid_edit,
+                )
+                if main_feat:
+                    target_m_name = None
+                    if is_uuid_edit:
+                        for cand in ("map_uuid", "sf_map_uuid", "mapid", "uuid"):
+                            idx = main_layer.fields().lookupField(cand)
+                            if idx != -1:
+                                target_m_name = main_layer.fields().at(idx).name()
+                                break
+                    if not target_m_name:
+                        for cand in (field_name[3:] if field_name.startswith("sf_") else field_name, field_name):
+                            idx = main_layer.fields().lookupField(cand)
+                            if idx != -1:
+                                target_m_name = main_layer.fields().at(idx).name()
+                                break
+                    if target_m_name:
+                        m_idx = main_layer.fields().indexOf(target_m_name)
+                        if m_idx != -1:
+                            if not main_layer.isEditable():
+                                main_layer.startEditing()
+                            field_type = main_layer.fields().at(m_idx).type()
+                            if field_type == QVariant.Bool:
+                                val_to_set = new_val_str.strip().lower() in ("true", "1", "t", "yes", "deleted")
+                            else:
+                                val_to_set = new_val_str
+                            main_layer.changeAttributeValue(main_feat.id(), m_idx, val_to_set)
+                            applied_to_main = True
+
+            if is_uuid_edit:
+                item.setData(Qt.UserRole + 7, new_val_str)
+                item.setData(Qt.UserRole + 1, new_val_str)
+                if chk_item:
+                    chk_item.setData(Qt.UserRole + 7, new_val_str)
+                    chk_item.setData(Qt.UserRole + 1, new_val_str)
+
+            if is_uuid_edit:
+                status_targets = []
+                if applied_to_main:
+                    status_targets.append("Building Points")
+                if applied_to_form2 or self._pending_json_edits:
+                    status_targets.append("Form 2 Data")
+                target_desc = " & ".join(status_targets) if status_targets else "layer(s)"
+                self.lbl_footer_status.setText(f"Updated UUID/mapid = '{new_val_str}' for {target_desc} (Press Ctrl+S to save)")
+            elif applied_to_main:
+                self.lbl_footer_status.setText(f"Updated '{field_name}' = '{new_val_str}' for feature FID #{sf_fid} (Press Ctrl+S to save)")
+            else:
+                self._log_warning(f"Could not locate feature in main building layer for '{field_name}' = '{new_val_str}' (FID: {sf_fid}, UUID: {orig_sf_uuid}).")
+                self.lbl_footer_status.setText(f"Updated '{field_name}' in table, but feature not found in building layer (Press Ctrl+S to save)")
+
+        # Update cell styling for other fields
+        if fn_lower in ("status", "sf_status"):
+            is_del = (new_val_str.lower() == "deleted")
+            self._style_table_cell(item, "deleted" if is_del else "modified")
+            act_w = table.cellWidget(row, table.columnCount() - 1)
+            if act_w:
+                for child in act_w.findChildren(QPushButton):
+                    if child.text() in ("Delete", "Deleted"):
+                        child.setText("Deleted" if is_del else "Delete")
+                        self._style_row_delete_button(child, is_deleted=is_del)
+        else:
+            # Subtle highlight to show cell was manually modified
+            self._style_table_cell(item, "modified")
+        getattr(self, "_mark_unsaved_table_edit", lambda: None)()
+
+    def _find_main_feature(
+        self,
+        main_layer: QgsVectorLayer,
+        fid: Any = None,
+        map_uuid: Optional[str] = None,
+        is_editing_uuid: bool = False,
+    ) -> Optional[QgsFeature]:
+        """
+        Locate a feature in main_layer prioritizing fid, then fallback to map_uuid.
+        Guarantees correct feature resolution even if duplicate map_uuids exist.
+        """
+        if not main_layer or not main_layer.isValid():
+            return None
+
+        # Clean fid to avoid checking string 'NULL' or None
+        clean_fid = None
+        if fid is not None and fid != NULL:
+            s = str(fid).strip()
+            if s and s.lower() not in ("null", "none"):
+                clean_fid = int(s) if s.isdigit() else fid
+
+        m_flds = {f.name().lower(): f.name() for f in main_layer.fields()}
+        u_col = m_flds.get("map_uuid") or m_flds.get("sf_map_uuid") or m_flds.get("mapid") or m_flds.get("uuid")
+
+        # 1. Primary: Locate by native QGIS internal feature ID ($id)
+        fid_fallback_feat = None
+        if clean_fid is not None:
+            try:
+                feat = main_layer.getFeature(int(clean_fid))
+                if feat.isValid():
+                    fid_fallback_feat = feat
+                    clean_u = str(map_uuid).strip() if (map_uuid is not None and map_uuid != NULL) else ""
+                    if clean_u.lower() in ("null", "none", "nan"):
+                        clean_u = ""
+                    if not clean_u or not u_col:
+                        return feat
+                    raw_feat_u = feat[u_col]
+                    feat_u = "" if (raw_feat_u is None or raw_feat_u == NULL) else str(raw_feat_u).strip()
+                    if feat_u.lower() in ("null", "none", "nan"):
+                        feat_u = ""
+                    if not feat_u or feat_u.lower() == clean_u.lower():
+                        return feat
+            except Exception:
+                pass
+
+        # 2. Fallback: Locate by map_uuid / mapid across all alias columns
+        if map_uuid is not None and map_uuid != NULL:
+            clean_uuid = str(map_uuid).strip().replace("'", "''")
+            if clean_uuid and clean_uuid.lower() not in ("null", "none", "nan"):
+                for cand_col in ("map_uuid", "sf_map_uuid", "mapid", "sf_mapid", "uuid"):
+                    if cand_col in m_flds:
+                        real_col = m_flds[cand_col]
+                        try:
+                            for f in main_layer.getFeatures(QgsFeatureRequest().setFilterExpression(f'"{real_col}" = \'{clean_uuid}\'')):
+                                return f
+                        except Exception:
+                            pass
+
+        # 3. Fallback: Locate by fid / sf_fid attribute if present in main_layer
+        if clean_fid is not None:
+            for fid_key in ("fid", "sf_fid"):
+                if fid_key in m_flds:
+                    try:
+                        fid_attr = m_flds[fid_key]
+                        if isinstance(clean_fid, int):
+                            expr = f'"{fid_attr}" = {clean_fid}'
+                        else:
+                            expr = f'"{fid_attr}" = \'{str(clean_fid).replace(chr(39), chr(39)+chr(39))}\''
+                        for f in main_layer.getFeatures(QgsFeatureRequest().setFilterExpression(expr)):
+                            return f
+                    except Exception:
+                        pass
+
+        # 4. Final fallback: if native FID matched a valid feature even when map_uuid differed (e.g. df_map_uuid mismatch)
+        if fid_fallback_feat is not None and fid_fallback_feat.isValid():
+            return fid_fallback_feat
+
+        return None
+
+    def _find_form2_feature(
+        self,
+        form2_layer: QgsVectorLayer,
+        fid: Any = None,
+        map_uuid: Optional[str] = None,
+    ) -> Optional[QgsFeature]:
+        """
+        Locate a feature in form2_layer prioritizing fid, then fallback to map_uuid.
+        """
+        if not form2_layer or not form2_layer.isValid():
+            return None
+
+        f_names_lower = [f.name().lower() for f in form2_layer.fields()]
+
+        # 1. Locate by fid attribute if 'fid' or 'df_fid' exists
+        for fid_name in ("fid", "df_fid"):
+            if fid is not None and fid_name in f_names_lower:
+                try:
+                    if isinstance(fid, int) or (isinstance(fid, str) and str(fid).isdigit()):
+                        expr = f'"{fid_name}" = {int(fid)}'
+                    else:
+                        expr = f'"{fid_name}" = \'{str(fid).replace(chr(39), chr(39)+chr(39))}\''
+                    for f in form2_layer.getFeatures(QgsFeatureRequest().setFilterExpression(expr)):
+                        return f
+                except Exception:
+                    pass
+
+        # 2. Locate by QGIS internal feature ID
+        if fid is not None:
+            try:
+                feat = form2_layer.getFeature(int(fid))
+                if feat.isValid():
+                    return feat
+            except Exception:
+                pass
+
+        # 3. Fallback: Locate by map_uuid or mapid
+        if map_uuid:
+            clean_uuid = str(map_uuid).strip().replace("'", "''")
+            for uuid_col in ("mapid", "df_mapid", "map_uuid", "df_map_uuid", "uuid"):
+                if uuid_col in f_names_lower:
+                    try:
+                        for f in form2_layer.getFeatures(QgsFeatureRequest().setFilterExpression(f'"{uuid_col}" = \'{clean_uuid}\'')):
+                            return f
+                    except Exception:
+                        pass
+
+        return None
 
     # -----------------------------------------------------------------------
     # Process: Table Selection & Batch Toolbar Actions
     # -----------------------------------------------------------------------
+    def _toggle_select_all(
+        self,
+        table: QTableWidget,
+        btn_select_all: QPushButton,
+        val_id: Optional[str] = None,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+    ):
+        """Toggle checking/unchecking all visible rows in the table."""
+        if not is_valid_qobject(self) or not is_valid_qobject(table):
+            return
+        visible_rows = [r for r in range(table.rowCount()) if not table.isRowHidden(r)]
+        all_checked = all(
+            table.item(r, 0) and table.item(r, 0).checkState() == Qt.Checked
+            for r in visible_rows
+        ) if visible_rows else False
 
+        target_state = Qt.Unchecked if all_checked else Qt.Checked
+        table.setProperty("is_populating", True)
+        for r in visible_rows:
+            it = table.item(r, 0)
+            if it:
+                it.setCheckState(target_state)
+        table.setProperty("is_populating", False)
+
+        checked_count = len(visible_rows) if target_state == Qt.Checked else 0
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            is_dedup_selected = bool(
+                combo_actions and str(combo_actions.currentData(Qt.UserRole) or "") == "deduplicate_features"
+            )
+            btn_update_selected.setText(f"Apply Fix Action ({checked_count})" if checked_count > 0 else "Apply Fix Action")
+            btn_update_selected.setEnabled(checked_count > 0 or is_dedup_selected)
+        btn_select_all.setText("Select None" if target_state == Qt.Checked else "Select All")
+        toggle_ic = QgsApplication.getThemeIcon(
+            "mActionDeselectAll.svg" if target_state == Qt.Checked else "mActionSelectAll.svg"
+        )
+        if not toggle_ic.isNull():
+            btn_select_all.setIcon(toggle_ic)
+
+    def _delete_selected_features(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Directly mark checked features as 'deleted' regardless of validation check or file."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        if not is_valid_qobject(table):
+            return
+
+        _del_total = sum(
+            1 for _r in range(table.rowCount())
+            if table.item(_r, 0) is not None and table.item(_r, 0).checkState() == Qt.Checked
+        )
+        self._start_process_progress(
+            "Marking selected features as deleted...",
+            initial=0,
+            total_items=max(_del_total, 1),
+        )
+        try:
+            from .cbms_mv_fix import cbms_mv_fix
+            cbms_mv_fix.delete_selected_features(
+                self,
+                layer,
+                table,
+                combo_actions=combo_actions,
+                btn_actions=btn_actions,
+                btn_update_selected=btn_update_selected,
+            )
+            getattr(self, "_update_save_discard_ui_state", lambda: None)()
+        finally:
+            self._finish_process_progress()
+
+    def _on_concatenate_ea_geocode(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Directly concatenate EA geocode on checked features regardless of validation check or file."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        self._fix_selected_features("concatenate_ea_geocode", layer, table)
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+
+    def _on_concatenate_bsn_geoid(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Directly concatenate BSN GEOID on checked features regardless of validation check or file."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        self._fix_selected_features("concatenate_bsn_geoid", layer, table)
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+
+    def _on_copy_geometry_to_coordinates(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Directly copy point geometry to coordinates on checked features regardless of validation check or file."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        self._fix_selected_features("copy_geometry_to_coordinates", layer, table)
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+
+    def _on_update_datafile_coordinates(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Directly update datafile coordinates (df_longitude, df_latitude) based on sf_longitude and sf_latitude."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        self._fix_selected_features("update_datafiles_coordinates", layer, table)
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+
+    def _on_generate_point_geometry(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Directly generate point geometry for checked features regardless of validation check or file."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        self._fix_selected_features("generate_point_geometry", layer, table)
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+
+    def _on_update_point_geometry(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Directly update point geometry using sf_longitude and sf_latitude for selected/checked features."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        self._fix_selected_features("update_point_geometry", layer, table)
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+
+    def _on_update_values_by_expression(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Prompt for a QGIS expression and target column, then apply to selected/checked rows."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        if not is_valid_qobject(table):
+            return
+
+        from .cbms_mv_fix.update_values_by_expression_fix import update_values_by_expression
+        res = update_values_by_expression(self, layer, table)
+        if res and res.get("cancelled"):
+            return
+
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+
+    def _on_add_justification(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        **kwargs,
+    ):
+        """Prompt for a justification reason and append '[Justified: <val_id>] <reason>' to sf_remarks."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        if not is_valid_qobject(table):
+            return
+
+        from .cbms_mv_fix.add_justification_fix import add_justification
+        res = add_justification(self, layer, table)
+        if res and res.get("cancelled"):
+            return
+
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+
+    def _on_deduplicate_features(
+        self,
+        *args,
+        combo_actions: Optional[QComboBox] = None,
+        btn_actions: Optional[Any] = None,
+        btn_update_selected: Optional[QPushButton] = None,
+        process_all: bool = False,
+        **kwargs,
+    ):
+        """Directly deduplicate features regardless of validation check or file."""
+        if not is_valid_qobject(self):
+            return
+        if len(args) >= 2 and hasattr(args[1], "rowCount"):
+            layer, table = args[0], args[1]
+        elif len(args) >= 3 and hasattr(args[2], "rowCount"):
+            layer, table = args[1], args[2]
+        else:
+            layer = kwargs.get("layer")
+            table = kwargs.get("table")
+
+        if not is_valid_qobject(table):
+            return
+
+        _dup_checked = sum(
+            1 for _r in range(table.rowCount())
+            if table.item(_r, 0) is not None and table.item(_r, 0).checkState() == Qt.Checked
+        )
+        _dup_total = table.rowCount() if (process_all or _dup_checked == 0) else _dup_checked
+        self._start_process_progress(
+            "Checking and removing duplicates...",
+            initial=0,
+            total_items=max(_dup_total, 1),
+        )
+        try:
+            from .cbms_mv_fix.deduplicate_features_fix import deduplicate_features
+            deduplicate_features(
+                self,
+                layer,
+                table,
+                combo_actions=combo_actions,
+                btn_actions=btn_actions,
+                btn_update_selected=btn_update_selected,
+                process_all=process_all,
+            )
+        finally:
+            self._finish_process_progress()
+        if combo_actions:
+            combo_actions.setItemText(0, "Actions")
+        elif btn_actions:
+            btn_actions.setText("Actions ▾")
+        if btn_update_selected:
+            btn_update_selected.setText("Apply Fix Action")
+            btn_update_selected.setEnabled(False)
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+
+    def _fix_selected_features(self, val_id: str, layer: QgsVectorLayer, table: QTableWidget):
+        """Batch execute fix for all checked rows in the table, deduplicated by unique (fid + map_uuid)."""
+        if not is_valid_qobject(self):
+            return
+
+        def _has_id(v: Any) -> bool:
+            return v is not None and str(v).strip() not in ("", "NULL", "None", "null", "none")
+
+        target_fids = []
+        target_uuids = []
+        target_rows = []
+        target_err_fids = []
+        target_keys = set()
+        seen_keys = set()
+
+        def _collect_row_target(r: int, item0: Any) -> None:
+            s_id = item0.data(Qt.UserRole)
+            u = item0.data(Qt.UserRole + 1)
+            e_id = item0.data(Qt.UserRole + 3)
+            df_f = item0.data(Qt.UserRole + 4)
+            df_u = item0.data(Qt.UserRole + 5)
+            sf_f = item0.data(Qt.UserRole + 6)
+            sf_u = item0.data(Qt.UserRole + 7)
+
+            if _has_id(sf_f):
+                spatial_fid = sf_f
+            elif _has_id(s_id) and not _has_id(df_f) and s_id != e_id:
+                spatial_fid = s_id
+            else:
+                spatial_fid = None
+
+            if spatial_fid is not None:
+                best_fid = spatial_fid
+            elif _has_id(df_f):
+                best_fid = df_f
+            elif _has_id(s_id):
+                best_fid = s_id
+            else:
+                best_fid = e_id
+
+            best_uuid = ""
+            for cand_u in (sf_u, u, df_u):
+                if _has_id(cand_u):
+                    best_uuid = str(cand_u).strip()
+                    break
+
+            ukey = make_unique_feature_key(best_fid, best_uuid)
+            if ukey:
+                target_keys.add(ukey)
+                target_keys.add(ukey.lower())
+            if spatial_fid is None and best_uuid:
+                uuid_only_key = make_unique_feature_key(None, best_uuid)
+                if uuid_only_key:
+                    target_keys.add(uuid_only_key)
+                    target_keys.add(uuid_only_key.lower())
+
+            dedup_key = ukey if ukey else f"row_{r}"
+            if dedup_key in seen_keys:
+                return
+            seen_keys.add(dedup_key)
+
+            target_rows.append(r)
+            if _has_id(e_id):
+                target_err_fids.append(e_id)
+
+            if spatial_fid is not None:
+                target_fids.append(spatial_fid)
+            elif not best_uuid and _has_id(best_fid):
+                target_fids.append(best_fid)
+            else:
+                target_fids.append(None)
+            target_uuids.append(best_uuid)
+
+        for r in range(table.rowCount()):
+            if table.isRowHidden(r):
+                continue
+            item0 = table.item(r, 0)
+            if item0 and item0.checkState() == Qt.Checked:
+                _collect_row_target(r, item0)
+
+        if not target_rows:
+            # Fallback: if no checkboxes are ticked, check if rows are highlighted / selected via selectionModel
+            if hasattr(table, "selectionModel") and table.selectionModel():
+                sel_rows = sorted(set(idx.row() for idx in table.selectionModel().selectedRows()))
+                for r in sel_rows:
+                    if table.isRowHidden(r):
+                        continue
+                    item0 = table.item(r, 0)
+                    if item0:
+                        _collect_row_target(r, item0)
+
+        if not target_fids and not target_uuids and not target_rows:
+            QMessageBox.information(self, "Nothing Selected", "Please tick the checkbox or select at least one row first.")
+            return
+
+        self._execute_fix(
+            val_id,
+            layer,
+            table,
+            target_fids=target_fids,
+            target_uuids=target_uuids,
+            target_rows=target_rows,
+            target_keys=target_keys,
+            target_err_fids=target_err_fids,
+        )
+
+    def _execute_fix(
+        self,
+        val_id: str,
+        layer: QgsVectorLayer,
+        table: QTableWidget,
+        target_fids: Optional[List[Any]] = None,
+        target_uuids: Optional[List[str]] = None,
+        target_rows: Optional[List[int]] = None,
+        target_keys: Optional[Any] = None,
+        target_err_fids: Optional[List[Any]] = None,
+    ):
+        """Execute automated fix for one or more features using registered fix handler."""
+        if not is_valid_qobject(self):
+            return
+        handler = get_fix_handler(val_id)
+        if not handler:
+            QMessageBox.warning(
+                self,
+                "No Automatic Fix",
+                f"There is no automatic fix for this check ('{val_id}'). Please edit the values directly in the table.",
+            )
+            return
+
+        main_layer = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+        active_target_layer = main_layer if (main_layer and main_layer.isValid()) else layer
+        if not active_target_layer or not active_target_layer.isValid():
+            QMessageBox.critical(
+                self,
+                "Map Layer Missing",
+                "The fix cannot run because the building points layer is not loaded.",
+            )
+            return
+
+        if active_target_layer and active_target_layer.isValid() and not active_target_layer.isEditable():
+            try:
+                active_target_layer.startEditing()
+            except Exception:
+                pass
+        if layer and layer.isValid() and layer != active_target_layer and not layer.isEditable():
+            try:
+                layer.startEditing()
+            except Exception:
+                pass
+
+        _fix_total = len(target_rows) if target_rows else (len(target_fids) if target_fids else 0)
+        self._start_process_progress(
+            f"Processing {_fix_total:,} selected record(s)..." if _fix_total > 0 else "Applying fix action...",
+            initial=0,
+            total_items=_fix_total if _fix_total > 0 else None,
+        )
+        prev_suppress_handler = getattr(self, "_suppress_dirty_ui_refresh", False)
+        self._suppress_dirty_ui_refresh = True
+        _blocked_layers: List[Tuple[Any, bool]] = []
+        for _bl in (active_target_layer, layer):
+            if _bl and _bl.isValid() and all(_bl is not x[0] for x in _blocked_layers):
+                try:
+                    _blocked_layers.append((_bl, _bl.blockSignals(True)))
+                except Exception:
+                    pass
+        try:
+            feedback = QgsProcessingFeedback()
+            try:
+                if _fix_total > 0:
+                    feedback.progressChanged.connect(
+                        lambda p: self._update_process_progress(int((float(p) / 100.0) * _fix_total), total_items=_fix_total)
+                    )
+                else:
+                    feedback.progressChanged.connect(
+                        lambda p: self._update_process_progress(10 + int(float(p) * 0.70))
+                    )
+            except Exception:
+                pass
+            try:
+                res = handler(
+                    active_target_layer,
+                    target_fids=target_fids,
+                    target_uuids=target_uuids,
+                    feedback=feedback,
+                    error_layer=layer,
+                    table=table,
+                    dialog=self,
+                    target_rows=target_rows,
+                    target_keys=target_keys,
+                    target_err_fids=target_err_fids,
+                )
+            except TypeError as te:
+                te_msg = str(te).lower()
+                if "keyword argument" in te_msg or "positional argument" in te_msg or "takes" in te_msg:
+                    res = handler(active_target_layer, target_uuids or target_fids, feedback=feedback)
+                else:
+                    raise te
+
+        except Exception as exc:
+            self._finish_process_progress()
+            import traceback
+            err_details = traceback.format_exc()
+            try:
+                from qgis.core import Qgis, QgsMessageLog
+                QgsMessageLog.logMessage(f"Fix execution error for '{val_id}':\n{err_details}", "CBMS MV", Qgis.Critical)
+            except Exception:
+                pass
+            QMessageBox.critical(
+                self,
+                "Fix Failed",
+                f"Something went wrong while applying the fix for '{val_id}':\n{exc}",
+            )
+            return
+        finally:
+            for _bl, _prev_b in _blocked_layers:
+                try:
+                    if _bl and _bl.isValid():
+                        _bl.blockSignals(_prev_b)
+                except Exception:
+                    pass
+            self._suppress_dirty_ui_refresh = prev_suppress_handler
+
+        if not res.get("success"):
+            self._finish_process_progress()
+            if res.get("cancelled"):
+                return
+            QMessageBox.warning(
+                self,
+                res.get("title", "Fix Not Applied"),
+                res.get("message", "The fix could not be applied."),
+            )
+            return
+
+        self._update_process_progress(
+            max(1, _fix_total - 1) if _fix_total > 1 else (1 if _fix_total == 1 else 85),
+            f"Updating table ({_fix_total:,} record(s))..." if _fix_total > 0 else "Updating table...",
+        )
+
+        updated_values = res.get("updated_values", {})
+        fixed_count = res.get("fixed_count", len(updated_values))
+
+        def _non_empty(v: Any) -> bool:
+            return v is not None and str(v).strip().lower() not in ("", "null", "none", "nan")
+
+        target_rows_set = set(target_rows) if target_rows else set()
+        target_err_set = {str(x).strip() for x in (target_err_fids or []) if _non_empty(x)}
+        has_any_err_keys = any(isinstance(k, str) and k.startswith("err_") for k in updated_values)
+        has_structured_keys = any(
+            isinstance(k, str) and (k.startswith(("sf_", "err_", "df_", "row_", "uuid_")) or "_" in k)
+            for k in updated_values
+        )
+        # Synchronize table cells and layer across all rows matching unique features
+        table.setProperty("is_populating", True)
+        was_table_signals_blocked = table.blockSignals(True) if hasattr(table, "blockSignals") else False
+        was_sorting_enabled = table.isSortingEnabled() if hasattr(table, "isSortingEnabled") else False
+        if was_sorting_enabled:
+            table.setSortingEnabled(False)
+        self._suppress_dirty_ui_refresh = True
+        if hasattr(table, "setUpdatesEnabled"):
+            table.setUpdatesEnabled(False)
+        try:
+            if not layer.isEditable():
+                layer.startEditing()
+            _sync_layer_blocked = layer.blockSignals(True) if (layer and layer.isValid()) else False
+            _sync_edit_cmd = False
+            if layer and layer.isValid() and layer.isEditable():
+                try:
+                    layer.beginEditCommand(f"Sync Fix Table ({val_id})")
+                    _sync_edit_cmd = True
+                except Exception:
+                    pass
+
+            layer_field_idx_map: Dict[str, int] = (
+                {f.name(): idx for idx, f in enumerate(layer.fields())}
+                if (layer and hasattr(layer, "fields"))
+                else {}
+            )
+            layer_field_type_map: Dict[str, Any] = (
+                {f.name(): f.type() for f in layer.fields()}
+                if (layer and hasattr(layer, "fields"))
+                else {}
+            )
+            rows_to_iter = target_rows if target_rows is not None else range(table.rowCount())
+            col_count = table.columnCount()
+            rows_updated_in_table = 0
+
+            for r in rows_to_iter:
+                item0 = table.item(r, 0)
+                if not item0:
+                    continue
+                r_fid = item0.data(Qt.UserRole)
+                r_uuid = str(item0.data(Qt.UserRole + 1)).strip() if _non_empty(item0.data(Qt.UserRole + 1)) else ""
+                r_err_fid = item0.data(Qt.UserRole + 3)
+                r_df_fid = item0.data(Qt.UserRole + 4)
+                r_df_uuid = str(item0.data(Qt.UserRole + 5)).strip() if _non_empty(item0.data(Qt.UserRole + 5)) else ""
+                r_sf_fid = item0.data(Qt.UserRole + 6)
+                r_sf_uuid = str(item0.data(Qt.UserRole + 7)).strip() if _non_empty(item0.data(Qt.UserRole + 7)) else ""
+
+                if _non_empty(r_sf_fid):
+                    r_spatial_fid = r_sf_fid
+                elif _non_empty(r_fid) and not _non_empty(r_df_fid) and r_fid != r_err_fid:
+                    r_spatial_fid = r_fid
+                else:
+                    r_spatial_fid = None
+
+                if r_spatial_fid is not None:
+                    best_rfid = r_spatial_fid
+                elif _non_empty(r_df_fid):
+                    best_rfid = r_df_fid
+                elif _non_empty(r_fid):
+                    best_rfid = r_fid
+                else:
+                    best_rfid = r_err_fid
+
+                best_ruuid = r_sf_uuid or r_uuid or r_df_uuid
+                is_checked_row = (
+                    (r in target_rows_set)
+                    or (_non_empty(r_err_fid) and str(r_err_fid).strip() in target_err_set)
+                    or (not target_rows_set and not target_err_set)
+                )
+
+                col_updates = None
+                fid_candidates = []
+                if is_checked_row:
+                    fid_candidates.append(f"row_{r}")
+                    if _non_empty(r_err_fid):
+                        fid_candidates.append(f"err_{r_err_fid}")
+
+                if r_spatial_fid is not None:
+                    sf_uk = make_unique_feature_key(r_spatial_fid, best_ruuid)
+                    if sf_uk:
+                        fid_candidates.extend([f"sf_{sf_uk}", f"sf_{sf_uk.lower()}", sf_uk, sf_uk.lower()])
+                else:
+                    if _non_empty(r_df_fid):
+                        df_uk = make_unique_feature_key(r_df_fid, r_df_uuid or best_ruuid)
+                        if df_uk:
+                            fid_candidates.extend([f"df_{df_uk}", f"df_{df_uk.lower()}"])
+                    row_ukey = make_unique_feature_key(best_rfid, best_ruuid)
+                    if row_ukey:
+                        fid_candidates.extend([row_ukey, row_ukey.lower()])
+                    if best_ruuid and (not has_any_err_keys or is_checked_row):
+                        fid_candidates.append(f"uuid_{best_ruuid.lower()}")
+
+                if is_checked_row and not has_structured_keys:
+                    if r_spatial_fid is not None:
+                        fid_candidates.extend([r_spatial_fid, str(r_spatial_fid)])
+                    elif _non_empty(best_rfid):
+                        fid_candidates.extend([best_rfid, str(best_rfid)])
+                    if best_ruuid:
+                        fid_candidates.extend([best_ruuid, best_ruuid.lower()])
+                    fid_candidates.extend([r, str(r)])
+
+                for cand in fid_candidates:
+                    try:
+                        if cand in updated_values:
+                            col_updates = updated_values[cand]
+                            break
+                    except TypeError:
+                        pass
+
+                if col_updates:
+                    rows_updated_in_table += 1
+                    target_layer_fid = r_err_fid if r_err_fid is not None else r_fid
+                    for c in range(1, col_count - 1):
+                        c_item = table.item(r, c)
+                        if c_item:
+                            fname = c_item.data(Qt.UserRole + 2)
+                            if fname in col_updates:
+                                new_text = str(col_updates[fname])
+                                c_item.setText(new_text)
+                                # Highlight fixed cell in green
+                                self._style_table_cell(c_item, "fixed")
+                                # Also update result layer (coerce FID to int and match field type)
+                                f_idx = layer_field_idx_map.get(fname, -1)
+                                if f_idx != -1 and target_layer_fid is not None:
+                                    try:
+                                        _tfid_int = int(str(target_layer_fid).strip())
+                                        _raw_v = col_updates[fname]
+                                        _ft = layer_field_type_map.get(fname)
+                                        if _ft == QVariant.Double:
+                                            try:
+                                                _typed_v = float(str(_raw_v).strip())
+                                            except (ValueError, TypeError):
+                                                _typed_v = new_text
+                                        elif _ft in (QVariant.Int, QVariant.LongLong):
+                                            try:
+                                                _typed_v = int(float(str(_raw_v).strip()))
+                                            except (ValueError, TypeError):
+                                                _typed_v = new_text
+                                        elif _ft == QVariant.Bool:
+                                            _typed_v = str(_raw_v).strip().lower() in ("true", "1", "yes")
+                                        else:
+                                            _typed_v = new_text
+                                        layer.changeAttributeValue(_tfid_int, f_idx, _typed_v)
+                                    except (ValueError, TypeError):
+                                        pass
+                                # If fname is df_* or uuid/mapid, buffer into pending JSON edits
+                                fname_l = fname.lower()
+                                is_fix_uuid = fname_l in ("map_uuid", "mapid", "sf_map_uuid", "df_map_uuid", "df_mapid", "uuid")
+                                if fname_l.startswith("df_") or is_fix_uuid:
+                                    r_df_fid = c_item.data(Qt.UserRole + 4)
+                                    r_df_uuid = c_item.data(Qt.UserRole + 5)
+                                    rec_k = f"fid_{r_df_fid}" if r_df_fid is not None else f"uuid_{r_df_uuid or r_uuid}"
+                                    if rec_k not in self._pending_json_edits:
+                                        self._pending_json_edits[rec_k] = {
+                                            "df_fid": r_df_fid,
+                                            "uuid": r_df_uuid or r_uuid,
+                                            "props": {},
+                                        }
+                                    if is_fix_uuid:
+                                        self._pending_json_edits[rec_k]["props"]["map_uuid"] = new_text
+                                        self._pending_json_edits[rec_k]["props"]["mapid"] = new_text
+                                        self._pending_json_edits[rec_k]["props"]["df_map_uuid"] = new_text
+                                        self._pending_json_edits[rec_k]["props"]["df_mapid"] = new_text
+                                    else:
+                                        self._pending_json_edits[rec_k]["props"][fname[3:] if fname_l.startswith("df_") else fname] = new_text
+
+                    # Buffer Form 2 CSV/JSON persistence only for Form 2-targeted updates (never fall back to sf_fid as df_fid)
+                    raw_df_fid_item = item0.data(Qt.UserRole + 4)
+                    r_df_fid_buf = (
+                        raw_df_fid_item
+                        if (raw_df_fid_item is not None and str(raw_df_fid_item).strip() not in ("", "NULL", "None"))
+                        else None
+                    )
+                    r_df_uuid_buf = str(item0.data(Qt.UserRole + 5) or "").strip()
+                    if not r_df_uuid_buf and r_df_fid_buf is not None:
+                        r_df_uuid_buf = str(r_uuid or "").strip()
+                    rec_k_buf = f"fid_{r_df_fid_buf}" if r_df_fid_buf is not None else (f"uuid_{r_df_uuid_buf}" if r_df_uuid_buf else None)
+                    is_form2_action = str(val_id or "").strip().lower() in (
+                        "update_datafiles_coordinates",
+                        "update_datafile_coordinates",
+                        "generate_point_geometry",
+                    )
+                    if rec_k_buf and (is_form2_action or r_df_fid_buf is not None):
+                        buf_props: Dict[str, str] = {}
+                        for col_k, col_v in col_updates.items():
+                            col_kl = str(col_k).lower()
+                            if col_kl in ("map_uuid", "mapid", "df_map_uuid", "df_mapid", "uuid"):
+                                buf_props["map_uuid"] = str(col_v)
+                                buf_props["mapid"] = str(col_v)
+                                buf_props["df_map_uuid"] = str(col_v)
+                                buf_props["df_mapid"] = str(col_v)
+                            elif col_kl in ("bsn_geoid", "df_bsn_geoid"):
+                                buf_props["bsn_geoid"] = str(col_v)
+                                buf_props["df_bsn_geoid"] = str(col_v)
+                            elif col_kl in ("ea_geocode", "df_ea_geocode"):
+                                buf_props["ea_geocode"] = str(col_v)
+                                buf_props["df_ea_geocode"] = str(col_v)
+                            elif col_kl in ("bsn", "df_bsn", "bsn_code", "df_bsn_code"):
+                                buf_props["bsn"] = str(col_v)
+                                buf_props["df_bsn"] = str(col_v)
+                                buf_props["bsn_code"] = str(col_v)
+                                buf_props["df_bsn_code"] = str(col_v)
+                            elif col_kl in ("region_code", "df_region_code", "reg_code", "df_reg_code"):
+                                buf_props["region_code"] = str(col_v)
+                                buf_props["df_region_code"] = str(col_v)
+                            elif col_kl in ("province_code", "df_province_code"):
+                                buf_props["province_code"] = str(col_v)
+                                buf_props["df_province_code"] = str(col_v)
+                            elif col_kl in ("city_mun_code", "df_city_mun_code"):
+                                buf_props["city_mun_code"] = str(col_v)
+                                buf_props["df_city_mun_code"] = str(col_v)
+                            elif col_kl in ("barangay_code", "df_barangay_code", "barangay__code", "df_barangay__code"):
+                                buf_props["barangay_code"] = str(col_v)
+                                buf_props["df_barangay_code"] = str(col_v)
+                                buf_props["barangay__code"] = str(col_v)
+                                buf_props["df_barangay__code"] = str(col_v)
+                            elif col_kl in ("ean", "df_ean"):
+                                buf_props["ean"] = str(col_v)
+                                buf_props["df_ean"] = str(col_v)
+                            elif col_kl in ("correspondence_code", "df_correspondence_code"):
+                                buf_props["correspondence_code"] = str(col_v)
+                                buf_props["df_correspondence_code"] = str(col_v)
+                            elif col_kl.startswith("df_"):
+                                buf_props[col_k[3:]] = str(col_v)
+                                buf_props[col_k] = str(col_v)
+                        if buf_props:
+                            if rec_k_buf not in self._pending_json_edits:
+                                self._pending_json_edits[rec_k_buf] = {
+                                    "df_fid": r_df_fid_buf,
+                                    "uuid": r_df_uuid_buf,
+                                    "props": {},
+                                }
+                            self._pending_json_edits[rec_k_buf]["props"].update(buf_props)
+
+                    # Uncheck row after successful fix
+                    item0.setCheckState(Qt.Unchecked)
+
+                    # Update the row's Fix button to show Fixed
+                    action_cell = table.cellWidget(r, col_count - 1)
+                    if action_cell:
+                        for btn in action_cell.findChildren(QPushButton):
+                            if btn.text() == "Fix":
+                                btn.setText("Fixed")
+                                btn.setEnabled(False)
+                                self._style_row_fix_button(btn, enabled=False, fixed=True)
+        finally:
+            if locals().get("_sync_edit_cmd") and layer and layer.isValid():
+                try:
+                    layer.endEditCommand()
+                except Exception:
+                    pass
+            if layer and layer.isValid() and "_sync_layer_blocked" in locals():
+                try:
+                    layer.blockSignals(_sync_layer_blocked)
+                except Exception:
+                    pass
+            self._suppress_dirty_ui_refresh = False
+            if was_sorting_enabled and hasattr(table, "setSortingEnabled"):
+                table.setSortingEnabled(True)
+            if hasattr(table, "blockSignals"):
+                table.blockSignals(was_table_signals_blocked)
+            if hasattr(table, "setUpdatesEnabled"):
+                table.setUpdatesEnabled(True)
+            table.setProperty("is_populating", False)
+
+        # Refresh map canvas if available
+        if self.iface:
+            self.iface.mapCanvas().refresh()
+
+        if target_rows is not None and rows_updated_in_table > 0:
+            fixed_count = rows_updated_in_table
+        selected_total = len(target_rows) if target_rows is not None else 0
+        not_fixed_count = max(0, selected_total - fixed_count)
+
+        # Jargon-free action label and plain-English explanation for unfixed records
+        clean_act = str(val_id or "").strip().lower()
+        friendly_action_map = {
+            "concatenate_ea_geocode": "Fill EA Geocode",
+            "concatenate_bsn_geoid": "Fill Building Serial Number ID",
+            "generate_point_geometry": "Create Missing Map Points",
+            "copy_geometry_to_coordinates": "Copy Map Location to Coordinates",
+            "update_datafiles_coordinates": "Update Form 2 Coordinates",
+            "update_datafile_coordinates": "Update Form 2 Coordinates",
+            "update_point_geometry": "Move Map Point to Coordinates",
+            "delete_selected_features": "Mark Selected Records as Deleted",
+            "deduplicate_features": "Remove Duplicate Points",
+        }
+        action_label = friendly_action_map.get(clean_act, str(val_id or "Fix Action").replace("_", " ").title())
+
+        default_skip_reason_map = {
+            "concatenate_ea_geocode": (
+                "One or more required location codes (Province, City/Municipality, Barangay, or EA Number) "
+                "are blank, or no matching point was found on the map."
+            ),
+            "concatenate_bsn_geoid": (
+                "The EA Geocode, Building Serial Number (BSN), or location codes are blank, "
+                "or no matching point was found on the map."
+            ),
+            "generate_point_geometry": (
+                "The record already has a point on the map, or its coordinates are missing or invalid."
+            ),
+            "copy_geometry_to_coordinates": (
+                "No point is drawn on the map for that record yet, or no matching map point was found."
+            ),
+            "update_datafiles_coordinates": (
+                "The map coordinates are missing or invalid, or the record is not linked to a Form 2 entry."
+            ),
+            "update_datafile_coordinates": (
+                "The map coordinates are missing or invalid, or the record is not linked to a Form 2 entry."
+            ),
+            "update_point_geometry": (
+                "The longitude or latitude is blank or invalid, or no matching point was found on the map."
+            ),
+        }
+        default_skip_reason = default_skip_reason_map.get(
+            clean_act,
+            "Required information is missing or no matching record was found to update.",
+        )
+        null_cols_warn = str(res.get("null_columns_warning") or "").strip()
+        custom_skip_reason = str(res.get("skip_reason") or "").strip()
+        not_fixed_reason = custom_skip_reason or null_cols_warn or default_skip_reason
+
+        if fixed_count == 0:
+            self._finish_process_progress(f"No records were updated ({action_label}).")
+            zero_msg = (
+                f"Action: {action_label}\n\n"
+                f"• Updated: 0 record(s)\n"
+                f"• Not updated: {selected_total if selected_total > 0 else 'Selected'} record(s)\n"
+                f"  Reason: {not_fixed_reason}"
+            )
+            QMessageBox.warning(
+                self,
+                "No Records Updated",
+                zero_msg,
+            )
+            return
+
+        getattr(self, "_mark_unsaved_table_edit", lambda: None)()
+        count_summary = (
+            f"{fixed_count} of {selected_total} selected record(s)"
+            if (selected_total > fixed_count)
+            else f"{fixed_count} record(s)"
+        )
+        self._finish_process_progress(
+            f"Updated {count_summary} ({action_label}). Click 'Save Changes' (Ctrl+S) to keep them, or 'Discard' to undo."
+        )
+
+        if not_fixed_count > 0 or null_cols_warn:
+            partial_msg = (
+                f"Action: {action_label}\n\n"
+                f"• Updated: {fixed_count} record(s)\n"
+                f"• Not updated: {not_fixed_count} record(s)\n"
+                f"  Reason: {not_fixed_reason}\n\n"
+                f"These changes are not saved yet.\n"
+                f"Click 'Save Changes' (Ctrl+S) to keep them, or 'Discard' to undo."
+            )
+            QMessageBox.warning(
+                self,
+                "Partially Applied",
+                partial_msg,
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "Fix Applied",
+                f"Action: {action_label}\n\n"
+                f"• Updated: {fixed_count} record(s)\n\n"
+                f"These changes are not saved yet.\n"
+                f"Click 'Save Changes' (Ctrl+S) to keep them, or 'Discard' to undo.",
+            )
 
     # -----------------------------------------------------------------------
     # Process: Soft Delete & Status Synchronization (Delegated to cbms_mv_fix)
     # -----------------------------------------------------------------------
+    def _mark_feature_deleted(
+        self,
+        val_id: str,
+        layer: QgsVectorLayer,
+        table: QTableWidget,
+        source_fid: Any = None,
+        map_uuid: Optional[str] = None,
+        err_fid: Any = None,
+        button: Optional[QPushButton] = None,
+        prompt_confirm: bool = True,
+        target_status: Optional[str] = None,
+    ):
+        """Mark a single feature as 'deleted' via cbms_mv_fix."""
+        if not is_valid_qobject(self) or not is_valid_qobject(table):
+            return
+        from .cbms_mv_fix import cbms_mv_fix
+        cbms_mv_fix.mark_feature_deleted(
+            self,
+            val_id,
+            layer,
+            table,
+            source_fid=source_fid,
+            map_uuid=map_uuid,
+            err_fid=err_fid,
+            button=button,
+            prompt_confirm=prompt_confirm,
+            target_status=target_status,
+        )
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
 
+    def _sync_feature_status(
+        self,
+        val_id: str,
+        source_fid: Any = None,
+        map_uuid: Optional[str] = None,
+        new_status: str = "deleted",
+    ):
+        """Synchronize a status update into table via cbms_mv_fix."""
+        from .cbms_mv_fix import cbms_mv_fix
+        cbms_mv_fix.sync_feature_status(
+            self,
+            val_id,
+            source_fid=source_fid,
+            map_uuid=map_uuid,
+            new_status=new_status,
+        )
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
 
     # -----------------------------------------------------------------------
     # Process: Unsaved Dirty State & Contextual Save/Discard Synchronization
     # -----------------------------------------------------------------------
+    def _connect_layer_dirty_signals(self, layer: Optional[QgsVectorLayer]) -> None:
+        """Connect edit-buffer signals on a QGIS vector layer to refresh Save/Discard buttons live."""
+        if not layer or not hasattr(layer, "isValid") or not layer.isValid():
+            return
+        if not hasattr(self, "_dirty_watched_layer_ids"):
+            self._dirty_watched_layer_ids = set()
+        try:
+            lid = layer.id()
+        except Exception:
+            return
+        if not lid or lid in self._dirty_watched_layer_ids:
+            return
+        self._dirty_watched_layer_ids.add(lid)
+        for sig_name in ("layerModified", "editingStarted", "editingStopped", "attributeValueChanged", "geometryChanged"):
+            sig = getattr(layer, sig_name, None)
+            if sig is not None and hasattr(sig, "connect"):
+                try:
+                    sig.connect(self._on_watched_layer_dirty_changed)
+                except Exception:
+                    pass
 
+    def _on_watched_layer_dirty_changed(self, *args, **kwargs) -> None:
+        """Slot called whenever a watched QGIS layer's edit buffer state changes."""
+        if getattr(self, "_suppress_dirty_ui_refresh", False):
+            return
+        if is_valid_qobject(self):
+            getattr(self, "_update_save_discard_ui_state", lambda: None)()
+
+    def _has_unsaved_changes(self) -> bool:
+        """Return True if any in-memory table, Form 2, or QGIS layer buffer has unsaved edits."""
+        if not is_valid_qobject(self):
+            return False
+        if getattr(self, "_has_unsaved_table_edits", False):
+            return True
+        if getattr(self, "_pending_json_edits", None):
+            return True
+        main_layers = (
+            self._find_all_main_building_layers()
+            if hasattr(self, "_find_all_main_building_layers")
+            else ([self._find_existing_main_building_layer()] if hasattr(self, "_find_existing_main_building_layer") else [])
+        )
+        for main_layer in main_layers:
+            if main_layer and main_layer.isValid():
+                self._connect_layer_dirty_signals(main_layer)
+                if main_layer.isEditable() and main_layer.isModified():
+                    return True
+        form2_layers = (
+            self._find_all_form2_layers()
+            if hasattr(self, "_find_all_form2_layers")
+            else ([self._find_existing_form2_layer()] if hasattr(self, "_find_existing_form2_layer") else [])
+        )
+        for form2_layer in form2_layers:
+            if form2_layer and form2_layer.isValid():
+                self._connect_layer_dirty_signals(form2_layer)
+                if form2_layer.isEditable() and form2_layer.isModified():
+                    return True
+        result_layers = getattr(self, "_result_layers", None)
+        if result_layers:
+            for r_info in result_layers.values():
+                if isinstance(r_info, dict):
+                    r_lay = r_info.get("layer")
+                    if r_lay and hasattr(r_lay, "isValid") and r_lay.isValid():
+                        if r_lay.isEditable() and r_lay.isModified():
+                            return True
+        return False
+
+    def _mark_unsaved_table_edit(self) -> None:
+        """Mark that an in-memory table or fix edit occurred and refresh Save/Discard buttons."""
+        self._has_unsaved_table_edits = True
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+
+    def _update_save_discard_ui_state(self) -> None:
+        """Show/hide contextual Discard button and enable/disable Save Changes across all result tabs."""
+        if not is_valid_qobject(self):
+            return
+        dirty = self._has_unsaved_changes()
+        roots = []
+        central = getattr(self, "_central_container", None)
+        if central is not None and is_valid_qobject(central):
+            roots.append(central)
+        if self not in roots:
+            roots.append(self)
+        seen_btns = set()
+        for root in roots:
+            if not hasattr(root, "findChildren"):
+                continue
+            try:
+                for btn in root.findChildren(QPushButton, "btnDiscardChanges"):
+                    if id(btn) not in seen_btns and is_valid_qobject(btn):
+                        seen_btns.add(id(btn))
+                        btn.setVisible(dirty)
+                        btn.setEnabled(dirty)
+                for btn in root.findChildren(QPushButton, "btnSaveChanges"):
+                    if id(btn) not in seen_btns and is_valid_qobject(btn):
+                        seen_btns.add(id(btn))
+                        btn.setEnabled(dirty)
+                        btn.setToolTip(
+                            "Commit edits on GeoJSON and Form 2 data to disk and re-run check (Ctrl+S)"
+                            if dirty
+                            else "No unsaved changes to save"
+                        )
+            except Exception:
+                pass
+        dock = getattr(self, "_active_review_dock", None)
+        if dock is not None and is_valid_qobject(dock) and hasattr(dock, "_update_save_discard_ui_state"):
+            try:
+                dock._update_save_discard_ui_state()
+            except Exception:
+                pass
 
     # -----------------------------------------------------------------------
     # Process: Data Persistence, Save & Discard Confirmation
     # -----------------------------------------------------------------------
+    def _on_shortcut_save(self):
+        """Handle Ctrl+S shortcut, strictly scoped to this dialog window and its child controls."""
+        if not self.isActiveWindow():
+            return
+        self._prompt_save_confirmation()
 
+    def _save_csv_changes(self) -> Tuple[bool, int, str]:
+        """
+        Commit pending attribute edits to the Form 2 CSV file on disk.
+        Returns (success: bool, updated_count: int, message: str).
+        """
+        form2_path = self.file_form2.filePath().strip() if hasattr(self, "file_form2") else ""
+        if not form2_path:
+            return False, 0, "Form 2 CSV Data File path is not specified."
+        if not os.path.exists(form2_path):
+            return False, 0, f"Form 2 CSV Data File does not exist on disk:\n{form2_path}"
+
+        if not self._pending_json_edits:
+            return True, 0, "No pending Form 2 edits."
+
+        try:
+            with open(form2_path, "r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.reader(f)
+                try:
+                    header = next(reader)
+                except StopIteration:
+                    return False, 0, "CSV file is empty."
+                rows = list(reader)
+        except Exception as e:
+            return False, 0, f"Failed to read Form 2 CSV file:\n{e}"
+
+        header_lower = [h.strip().lower() for h in header]
+        fid_idx = None
+        for target in ("fid", "df_fid"):
+            if target in header_lower:
+                fid_idx = header_lower.index(target)
+                break
+
+        uuid_idx = None
+        for target in ("mapid", "df_mapid", "map_uuid", "df_map_uuid", "uuid", "df_uuid"):
+            if target in header_lower:
+                uuid_idx = header_lower.index(target)
+                break
+
+        # Locate or append updated_columns column
+        updated_var_idx = header_lower.index("updated_columns") if "updated_columns" in header_lower else None
+        if updated_var_idx is None:
+            header.append("updated_columns")
+            header_lower.append("updated_columns")
+            updated_var_idx = len(header) - 1
+            for r in rows:
+                r.append("")
+
+        updated_count = 0
+        for rec_k, record_info in self._pending_json_edits.items():
+            t_fid = record_info.get("df_fid")
+            t_uuid = str(record_info.get("uuid") or "").strip()
+            props = record_info.get("props", {})
+
+            target_row_idx = None
+
+            # 1. Match by fid column if present
+            if fid_idx is not None and t_fid is not None:
+                t_fid_str = str(t_fid).strip()
+                for r_idx, row in enumerate(rows):
+                    if fid_idx < len(row) and str(row[fid_idx]).strip() == t_fid_str:
+                        target_row_idx = r_idx
+                        break
+
+            # 2. Match by 1-based row index if no explicit fid column
+            if target_row_idx is None and fid_idx is None and t_fid is not None:
+                try:
+                    row_num = int(t_fid) - 1
+                    if 0 <= row_num < len(rows):
+                        target_row_idx = row_num
+                except (ValueError, TypeError):
+                    pass
+
+            # 3. Match by map_uuid
+            if target_row_idx is None and uuid_idx is not None and t_uuid:
+                for r_idx, row in enumerate(rows):
+                    if uuid_idx < len(row) and str(row[uuid_idx]).strip() == t_uuid:
+                        target_row_idx = r_idx
+                        break
+
+            if target_row_idx is not None:
+                row = rows[target_row_idx]
+                while len(row) < len(header):
+                    row.append("")
+
+                changed_cols_for_row = []
+                for prop_name, new_val in props.items():
+                    clean_p = prop_name.lower()
+                    clean_df_p = f"df_{clean_p}"
+                    col_idx = None
+                    for idx, h in enumerate(header_lower):
+                        if h == clean_p or h == clean_df_p:
+                            col_idx = idx
+                            break
+                        # Map map_uuid / mapid to CSV column headers
+                        if clean_p in ("map_uuid", "mapid", "uuid", "df_map_uuid", "df_mapid"):
+                            if h in ("mapid", "df_mapid", "map_uuid", "df_map_uuid", "uuid"):
+                                col_idx = idx
+                                break
+                        # Map bsn_geoid / df_bsn_geoid to CSV column headers
+                        if clean_p in ("bsn_geoid", "df_bsn_geoid"):
+                            if h in ("bsn_geoid", "df_bsn_geoid"):
+                                col_idx = idx
+                                break
+                        # Map ea_geocode / df_ea_geocode to CSV column headers
+                        if clean_p in ("ea_geocode", "df_ea_geocode"):
+                            if h in ("ea_geocode", "df_ea_geocode"):
+                                col_idx = idx
+                                break
+                        # Map bsn / df_bsn / bsn_code to CSV column headers
+                        if clean_p in ("bsn", "df_bsn", "bsn_code", "df_bsn_code"):
+                            if h in ("bsn", "df_bsn", "bsn_code", "df_bsn_code"):
+                                col_idx = idx
+                                break
+                        # Map region_code / df_region_code / reg_code to CSV column headers
+                        if clean_p in ("region_code", "df_region_code", "reg_code", "df_reg_code"):
+                            if h in ("region_code", "df_region_code", "reg_code", "df_reg_code"):
+                                col_idx = idx
+                                break
+
+                    # Preserve original Form 2 CSV schema: only update columns that already exist in the CSV header
+                    if col_idx is not None:
+                        actual_col_name = header[col_idx]
+                        row[col_idx] = str(new_val) if new_val is not None else ""
+                        if actual_col_name.lower() != "updated_columns":
+                            var_name = actual_col_name[3:] if actual_col_name.lower().startswith("df_") else actual_col_name
+                            changed_cols_for_row.append(var_name)
+
+                if changed_cols_for_row and updated_var_idx is not None:
+                    existing_val = str(row[updated_var_idx]).strip() if updated_var_idx < len(row) else ""
+                    existing_tokens = [t.strip() for t in existing_val.split("|") if t.strip()]
+                    combined = list(dict.fromkeys(existing_tokens + changed_cols_for_row))
+                    row[updated_var_idx] = "|".join(combined)
+
+                updated_count += 1
+
+        # Write back to Form 2 CSV file (atomic attempt with fallback for Windows file locks)
+        tmp_file = form2_path + ".tmp"
+        try:
+            with open(tmp_file, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(header)
+                writer.writerows(rows)
+            try:
+                os.replace(tmp_file, form2_path)
+            except PermissionError:
+                # On Windows, when QGIS holds an open OGR handle on the CSV layer,
+                # os.replace fails with [WinError 5] Access is denied.
+                # Direct overwrite succeeds because GDAL/OS permits shared write access.
+                with open(form2_path, "w", encoding="utf-8", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(header)
+                    writer.writerows(rows)
+        except PermissionError as e:
+            return False, 0, (
+                f"Permission denied while saving Form 2 CSV to disk:\n{e}\n\n"
+                "Tip: The file is currently open and locked by another program (e.g., Microsoft Excel).\n"
+                "Please close Microsoft Excel (or the application viewing this CSV) and try saving again."
+            )
+        except Exception as e:
+            return False, 0, f"Error saving Form 2 CSV to disk:\n{e}"
+        finally:
+            if os.path.exists(tmp_file):
+                try:
+                    os.remove(tmp_file)
+                except Exception:
+                    pass
+
+        self._pending_json_edits.clear()
+
+        # If a Form 2 table layer is loaded into QGIS canvas, refresh it
+        if self.project:
+            for lyr in self.project.mapLayers().values():
+                if lyr.name().startswith("Form 2 (") or (hasattr(lyr, "source") and lyr.source() == form2_path):
+                    try:
+                        lyr.dataProvider().forceReload()
+                        lyr.updateFields()
+                        lyr.triggerRepaint()
+                    except Exception:
+                        pass
+
+        return True, updated_count, f"Successfully saved {updated_count} record(s) to Form 2 CSV."
+
+    def _save_json_changes(self) -> Tuple[bool, int, str]:
+        """
+        Commit pending JSON attribute edits to the Form 2 JSON file on disk.
+        Returns (success: bool, updated_count: int, message: str).
+        """
+        form2_path = self.file_form2.filePath().strip()
+        if not form2_path:
+            return False, 0, "Form 2 Data File path is not specified."
+        if not os.path.exists(form2_path):
+            return False, 0, f"Form 2 Data File does not exist on disk:\n{form2_path}"
+
+        if not self._pending_json_edits:
+            return True, 0, "No pending JSON edits."
+
+        try:
+            with open(form2_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            return False, 0, f"Failed to read/parse Form 2 JSON file:\n{e}"
+
+        # Locate records container (mirroring load_cbms_json in gmdhelpers)
+        records = []
+        if isinstance(data, list):
+            records = data
+        elif isinstance(data, dict):
+            for key in ["records", "features", "data", "cover_page"]:
+                if key in data and isinstance(data[key], list):
+                    records = data[key]
+                    break
+            if not records:
+                records = [data]
+
+        has_fid_in_props = False
+        for rec in records:
+            props = rec.get("properties", rec) if isinstance(rec, dict) else {}
+            if isinstance(props, dict) and any(str(k).strip().lower() == "fid" for k in props.keys()):
+                has_fid_in_props = True
+                break
+
+        updated_count = 0
+        for rec_key, record_info in self._pending_json_edits.items():
+            t_df_fid = record_info.get("df_fid")
+            t_uuid = str(record_info.get("uuid") or "").strip()
+            props_to_update = record_info.get("props", {})
+
+            target_rec = None
+
+            # 1. Match by 1-based index if no explicit fid property exists
+            if not has_fid_in_props and t_df_fid is not None:
+                try:
+                    idx = int(t_df_fid) - 1
+                    if 0 <= idx < len(records):
+                        candidate = records[idx]
+                        c_props = candidate.get("properties", candidate) if isinstance(candidate, dict) else candidate
+                        if isinstance(c_props, dict):
+                            c_uuid = str(c_props.get("map_uuid") or c_props.get("df_map_uuid") or c_props.get("mapid") or c_props.get("df_mapid") or c_props.get("uuid") or "").strip()
+                            if not t_uuid or not c_uuid or c_uuid == t_uuid:
+                                target_rec = candidate
+                except (ValueError, TypeError):
+                    pass
+
+            # 2. Match by explicit 'fid' in record properties
+            if target_rec is None and t_df_fid is not None:
+                t_fid_str = str(t_df_fid).strip()
+                for rec in records:
+                    if not isinstance(rec, dict):
+                        continue
+                    c_props = rec.get("properties", rec) if isinstance(rec.get("properties"), dict) else rec
+                    if not isinstance(c_props, dict):
+                        continue
+                    for k, v in c_props.items():
+                        if str(k).strip().lower() in ("fid", "df_fid") and str(v).strip() == t_fid_str:
+                            target_rec = rec
+                            break
+                    if target_rec is not None:
+                        break
+
+            # 3. Match by map_uuid or mapid
+            if target_rec is None and t_uuid:
+                for rec in records:
+                    if not isinstance(rec, dict):
+                        continue
+                    c_props = rec.get("properties", rec) if isinstance(rec.get("properties"), dict) else rec
+                    if not isinstance(c_props, dict):
+                        continue
+                    for k, v in c_props.items():
+                        if str(k).strip().lower() in ("map_uuid", "df_map_uuid", "mapid", "df_mapid", "uuid") and str(v).strip() == t_uuid:
+                            target_rec = rec
+                            break
+                    if target_rec is not None:
+                        break
+
+            if target_rec is not None and isinstance(target_rec, dict):
+                target_dict = (
+                    target_rec.get("properties", target_rec)
+                    if isinstance(target_rec.get("properties"), dict)
+                    else target_rec
+                )
+                for prop_name, new_val in props_to_update.items():
+                    matched_key = None
+                    for existing_k in target_dict.keys():
+                        if existing_k == prop_name or existing_k.lower() == prop_name.lower():
+                            matched_key = existing_k
+                            break
+                    if not matched_key:
+                        for existing_k in target_dict.keys():
+                            if existing_k == f"df_{prop_name}" or existing_k.lower() == f"df_{prop_name}".lower():
+                                matched_key = existing_k
+                                break
+                    if not matched_key and prop_name.lower() in ("map_uuid", "mapid", "df_map_uuid", "df_mapid", "uuid"):
+                        for existing_k in target_dict.keys():
+                            if existing_k.lower() in ("map_uuid", "mapid", "df_map_uuid", "df_mapid", "uuid"):
+                                matched_key = existing_k
+                                break
+
+                    final_key = matched_key if matched_key else prop_name
+
+                    existing_val = target_dict.get(final_key)
+                    typed_val = new_val
+                    if existing_val is not None:
+                        if isinstance(existing_val, bool):
+                            typed_val = str(new_val).lower() in ("true", "1", "yes", "t")
+                        elif isinstance(existing_val, int) and not isinstance(existing_val, bool):
+                            try:
+                                typed_val = int(new_val)
+                            except (ValueError, TypeError):
+                                typed_val = new_val
+                        elif isinstance(existing_val, float):
+                            try:
+                                typed_val = float(new_val)
+                            except (ValueError, TypeError):
+                                typed_val = new_val
+                    target_dict[final_key] = typed_val
+
+                # Track updated_columns in JSON record
+                updated_key = "updated_columns"
+                existing_uv = str(target_dict.get(updated_key) or "").strip()
+                existing_tokens = [t.strip() for t in existing_uv.split("|") if t.strip()]
+                new_tokens = [
+                    (p[3:] if p.lower().startswith("df_") else p)
+                    for p in props_to_update.keys()
+                    if p.lower() != "updated_columns"
+                ]
+                if new_tokens:
+                    combined = list(dict.fromkeys(existing_tokens + new_tokens))
+                    target_dict[updated_key] = "|".join(combined)
+
+                updated_count += 1
+
+        # Write back to Form 2 JSON file (atomic attempt with fallback for Windows file locks)
+        tmp_file = form2_path + ".tmp"
+        try:
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            try:
+                os.replace(tmp_file, form2_path)
+            except PermissionError:
+                with open(form2_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2, ensure_ascii=False)
+        except PermissionError as e:
+            return False, 0, (
+                f"Permission denied while saving Form 2 JSON to disk:\n{e}\n\n"
+                "Tip: The file is currently open and locked by another program or text editor.\n"
+                "Please close any application holding this file and try saving again."
+            )
+        except Exception as e:
+            return False, 0, f"Error saving Form 2 JSON to disk:\n{e}"
+        finally:
+            if os.path.exists(tmp_file):
+                try:
+                    os.remove(tmp_file)
+                except Exception:
+                    pass
+
+        self._pending_json_edits.clear()
+
+        # If a Form 2 table layer is loaded into QGIS canvas, refresh it
+        if self.project:
+            for lyr in self.project.mapLayers().values():
+                if lyr.name().startswith("Form 2 (") or (hasattr(lyr, "source") and lyr.source() == form2_path):
+                    try:
+                        lyr.dataProvider().forceReload()
+                        lyr.triggerRepaint()
+                    except Exception:
+                        pass
+
+        return True, updated_count, f"Successfully saved {updated_count} record(s) to Form 2 JSON."
+
+    def _save_changes(self, target_val_id: Optional[str] = None, skip_rerun: bool = False) -> bool:
+        """
+        Commit pending edits on both the Geotagged Building Points (.geojson)
+        and Form 2 Data (.json) files to disk, and automatically re-run the
+        validation check for the current/target validation ID.
+        """
+        # Ensure any active cell editor in the table commits its value
+        focus_w = QApplication.focusWidget()
+        if focus_w:
+            if isinstance(focus_w, QLineEdit):
+                parent_table = None
+                curr = focus_w.parent() if hasattr(focus_w, "parent") else None
+                for _ in range(32):
+                    if not curr:
+                        break
+                    if isinstance(curr, QTableWidget):
+                        parent_table = curr
+                        break
+                    curr = curr.parent() if hasattr(curr, "parent") else None
+                if parent_table:
+                    parent_table.setFocus()
+            focus_w.clearFocus()
+
+        if hasattr(self, "results_tab_widget"):
+            try:
+                cur_tab = self.results_tab_widget.currentWidget()
+                if cur_tab:
+                    for tbl in cur_tab.findChildren(QTableWidget):
+                        tbl.setCurrentCell(-1, -1)
+            except Exception:
+                pass
+
+        main_layers = (
+            self._find_all_main_building_layers()
+            if hasattr(self, "_find_all_main_building_layers")
+            else []
+        )
+        primary_main_layer = self._get_or_load_main_building_layer()
+        if primary_main_layer and primary_main_layer not in main_layers:
+            main_layers.insert(0, primary_main_layer)
+
+        geojson_saved = False
+        geojson_err = None
+
+        self._start_process_progress("Saving changes to disk...", initial=0, total_items=3)
+
+        # 1. Commit GeoJSON Layer changes if dirty across all matching main building layers
+        for main_layer in main_layers:
+            if main_layer and main_layer.isValid() and main_layer.isEditable() and main_layer.isModified():
+                try:
+                    success = main_layer.commitChanges()
+                    if success:
+                        main_layer.startEditing()  # Keep editable for continued workflow
+                        geojson_saved = True
+                    else:
+                        errors = main_layer.commitErrors()
+                        geojson_err = "\n".join(errors) if errors else "Unknown commit error."
+                        break
+                except Exception as exc:
+                    geojson_err = str(exc)
+                    break
+
+        if geojson_err:
+            self._finish_process_progress("Save failed.")
+            QMessageBox.critical(
+                self,
+                "Save Failed",
+                f"Could not save changes to the building points file:\n{geojson_err}",
+            )
+            return False
+
+        self._update_process_progress(1, "Saving Form 2 data...", total_items=3)
+
+        # Reload any other non-modified duplicate layer instances pointing to the same file
+        if geojson_saved:
+            for main_layer in main_layers:
+                if main_layer and main_layer.isValid() and not main_layer.isModified():
+                    try:
+                        if hasattr(main_layer, "dataProvider") and main_layer.dataProvider():
+                            main_layer.dataProvider().forceReload()
+                        main_layer.triggerRepaint()
+                    except Exception:
+                        pass
+
+        # 2. Commit Form 2 Data (CSV or JSON) changes if dirty
+        form2_saved = False
+        form2_updated_count = 0
+        form2_path = self.file_form2.filePath().strip() if hasattr(self, "file_form2") else ""
+        form2_layers = (
+            self._find_all_form2_layers()
+            if hasattr(self, "_find_all_form2_layers")
+            else []
+        )
+        if isinstance(self, CbmsmvDialog) or "_find_existing_form2_layer" in getattr(self, "__dict__", {}):
+            form2_layer = self._find_existing_form2_layer()
+        else:
+            form2_layer = None
+        if form2_layer is None and "_get_or_load_form2_layer" in getattr(self, "__dict__", {}):
+            form2_layer = self._get_or_load_form2_layer()
+        if form2_layer and form2_layer not in form2_layers:
+            form2_layers.insert(0, form2_layer)
+
+        if form2_path.lower().endswith(".csv"):
+            if self._pending_json_edits:
+                ok, form2_updated_count, form2_msg = self._save_csv_changes()
+                if not ok:
+                    QMessageBox.critical(
+                        self,
+                        "Save Failed",
+                        f"Could not save changes to the Form 2 file:\n{form2_msg}",
+                    )
+                    return False
+                form2_saved = True
+                for f2_lyr in form2_layers:
+                    if f2_lyr and f2_lyr.isValid():
+                        try:
+                            if f2_lyr.isEditable() and f2_lyr.isModified():
+                                if getattr(f2_lyr, "providerType", lambda: "ogr")() == "memory":
+                                    f2_lyr.commitChanges()
+                                else:
+                                    f2_lyr.rollBack()
+                            if hasattr(f2_lyr, "dataProvider") and f2_lyr.dataProvider():
+                                f2_lyr.dataProvider().forceReload()
+                            f2_lyr.triggerRepaint()
+                        except Exception:
+                            pass
+            elif form2_layer and form2_layer.isValid() and form2_layer.isEditable() and form2_layer.isModified():
+                try:
+                    success = form2_layer.commitChanges()
+                    if success:
+                        form2_layer.startEditing()
+                        form2_saved = True
+                        form2_updated_count = len(self._pending_json_edits)
+                        self._pending_json_edits.clear()
+                    else:
+                        errors = form2_layer.commitErrors()
+                        form2_err = "\n".join(errors) if errors else "Unknown commit error."
+                        QMessageBox.critical(
+                            self,
+                            "Save Failed",
+                            f"Could not save changes to the Form 2 file:\n{form2_err}",
+                        )
+                        return False
+                except Exception as exc:
+                    QMessageBox.critical(
+                        self,
+                        "Save Failed",
+                        f"Could not save changes to the Form 2 file:\n{exc}",
+                    )
+                    return False
+        elif form2_path.lower().endswith(".json") and self._pending_json_edits:
+            ok, form2_updated_count, form2_msg = self._save_json_changes()
+            if not ok:
+                QMessageBox.critical(
+                    self,
+                    "Save Failed",
+                    f"Could not save changes to the Form 2 file:\n{form2_msg}",
+                )
+                return False
+            form2_saved = True
+        elif self._pending_json_edits:
+            ok, form2_updated_count, form2_msg = self._save_csv_changes()
+            if not ok:
+                QMessageBox.critical(
+                    self,
+                    "Save Failed",
+                    f"Could not save changes to the Form 2 file:\n{form2_msg}",
+                )
+                return False
+            form2_saved = True
+
+        # Clear cached reference / Form 2 indexes so subsequent fixes read fresh disk state
+        self._cached_f2_index = None
+        self._cached_ref_bldg_index = None
+        if hasattr(self, "_uncommitted_fid_map") and isinstance(self._uncommitted_fid_map, dict):
+            self._uncommitted_fid_map.clear()
+
+        # 3. Assemble saved message
+        saved_parts = []
+        if geojson_saved:
+            saved_parts.append("Building Points")
+        if form2_saved:
+            saved_parts.append(f"Form 2 Data ({form2_updated_count} record(s))")
+
+        if saved_parts:
+            saved_msg = f"Saved changes to: {' and '.join(saved_parts)}."
+        else:
+            saved_msg = "There were no changes to save."
+
+        # Clear modified flags on in-memory result layers and reset dirty state
+        if hasattr(self, "_result_layers") and self._result_layers:
+            for r_info in self._result_layers.values():
+                if isinstance(r_info, dict):
+                    r_lay = r_info.get("layer")
+                    if r_lay and hasattr(r_lay, "isValid") and r_lay.isValid() and r_lay.isEditable() and r_lay.isModified():
+                        try:
+                            r_lay.commitChanges()
+                            r_lay.startEditing()
+                        except Exception:
+                            pass
+        self._has_unsaved_table_edits = False
+        self._clear_move_point_undo_stack()
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+
+        # 4. Determine validation ID to re-run
+        val_id = target_val_id
+        if not val_id and hasattr(self, "results_tab_widget"):
+            cur_widget = self.results_tab_widget.currentWidget()
+            if cur_widget:
+                val_id = cur_widget.property("val_id")
+                if not val_id:
+                    stacked = cur_widget.findChild(QStackedWidget, "stackedCategoryTables")
+                    if stacked and stacked.currentWidget():
+                        val_id = stacked.currentWidget().property("val_id")
+                if not val_id:
+                    combo = cur_widget.findChild(QComboBox, "comboCategoryChecks")
+                    if combo and combo.currentData():
+                        val_id = combo.currentData()
+            if not val_id and self.results_tab_widget.currentIndex() > 0:
+                cur_text = self.results_tab_widget.tabText(self.results_tab_widget.currentIndex())
+                for r in self._rules:
+                    if r["id"] in cur_text:
+                        val_id = r["id"]
+                        break
+
+        # 5. Re-run validation check if a valid val_id is active (skip when dialog is closing or caller handles rerun)
+        if getattr(self, "_is_closing", False) or skip_rerun:
+            self._refresh_deleted_records_button()
+            self._finish_process_progress(saved_msg)
+            return True
+
+        # Keep top-bar Restore Deleted (N) button count synchronized
+        self._refresh_deleted_records_button()
+        self._update_process_progress(2, saved_msg, total_items=3)
+
+        if val_id:
+            self._rerun_validation_check(
+                val_id,
+                saved_msg=saved_msg,
+                trigger_full_rerun_on_clean=True,
+            )
+        else:
+            self._finish_process_progress(saved_msg)
+            QMessageBox.information(
+                self,
+                "Changes Saved",
+                saved_msg,
+            )
+
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+        return True
+
+    def _save_main_layer_changes(self):
+        """Backwards compatible alias for _save_changes."""
+        return self._save_changes()
+
+    def _prompt_save_confirmation(self, target_val_id: Optional[str] = None) -> bool:
+        """
+        Prompt user with Save / Cancel confirmation when Save Changes (or Ctrl+S) is triggered.
+        """
+        if not is_valid_qobject(self):
+            return False
+
+        if not self._has_unsaved_changes():
+            if hasattr(self, "lbl_footer_status") and self.lbl_footer_status:
+                self.lbl_footer_status.setText("There are no unsaved changes to save.")
+            getattr(self, "_update_save_discard_ui_state", lambda: None)()
+            return False
+
+        # Dedicated Save / Cancel confirmation when saving from the Deleted Features page
+        is_deleted_page = hasattr(self, "main_stack") and self.main_stack.currentIndex() == 2
+        if is_deleted_page:
+            reply = QMessageBox.question(
+                self,
+                "Save Changes",
+                "Do you want to save your restored building point changes to disk?",
+                QMessageBox.Save | QMessageBox.Cancel,
+                QMessageBox.Save,
+            )
+            if reply != QMessageBox.Save:
+                return False
+
+            ok = self._save_changes(target_val_id=None, skip_rerun=True)
+            if ok:
+                self._populate_deleted_page()
+                rem = self._deleted_table.rowCount() if hasattr(self, "_deleted_table") else 0
+                QMessageBox.information(
+                    self,
+                    "Restored & Saved",
+                    "Restored building point(s) have been saved.\n"
+                    f"Remaining deleted building point(s): {rem:,}.\n\n"
+                    "Re-run validation to include the restored point(s) in the latest checks.",
+                )
+            return ok
+
+        # Special Option-2 Post-Save Prompt when saving from the Recenter Points page
+        is_recenter_page = hasattr(self, "main_stack") and self.main_stack.currentIndex() == 3
+        if is_recenter_page:
+            form2_path = self.file_form2.filePath().strip() if hasattr(self, "file_form2") else ""
+            has_form2 = bool(form2_path and os.path.exists(form2_path))
+            moved_snapshot = dict(getattr(self, "_recenter_moved_coords", {}) or {})
+            moved_cnt = len(moved_snapshot)
+
+            if has_form2:
+                msg_box = QMessageBox(self)
+                msg_box.setIcon(QMessageBox.Question)
+                msg_box.setWindowTitle("Save Recentered Points")
+                msg_box.setText(
+                    f"Save your GeoJSON building point changes to disk"
+                    + (f" ({moved_cnt:,} point(s) moved)" if moved_cnt > 0 else "")
+                    + "?\n\n"
+                    "You can run the coordinate mismatch check right after saving to review and sync your Form 2 CSV datafile."
+                )
+                btn_check = msg_box.addButton("Save && Run Mismatch Check", QMessageBox.AcceptRole)
+                btn_save_only = msg_box.addButton("Save Only", QMessageBox.ActionRole)
+                btn_cancel = msg_box.addButton(QMessageBox.Cancel)
+                msg_box.setDefaultButton(btn_check)
+
+                # Ensure custom button labels are never clipped by QMessageBox's internal grid sizing
+                for b, txt in (
+                    (btn_check, "Save & Run Mismatch Check"),
+                    (btn_save_only, "Save Only"),
+                    (btn_cancel, "Cancel"),
+                ):
+                    if b is not None:
+                        w = max(b.sizeHint().width(), b.fontMetrics().horizontalAdvance(txt) + 52)
+                        b.setMinimumWidth(w)
+
+                msg_box.exec_()
+
+                clicked = msg_box.clickedButton()
+                if clicked == btn_cancel or clicked is None:
+                    return False
+
+                ok = self._save_changes(target_val_id=None, skip_rerun=True)
+                if not ok:
+                    return False
+
+                if hasattr(self, "_recenter_moved_coords"):
+                    self._recenter_moved_coords.clear()
+
+                if clicked == btn_check:
+                    if hasattr(self, "_switch_to_results"):
+                        self._switch_to_results()
+                    self._rerun_validation_check(
+                        "mv_2027_hp_1a_1101_map_uuid__invalid",
+                        saved_msg="GeoJSON changes saved.",
+                        trigger_full_rerun_on_clean=False,
+                    )
+                    return True
+
+                # Save Only
+                if hasattr(self, "lbl_footer_status") and self.lbl_footer_status:
+                    self.lbl_footer_status.setText("GeoJSON changes saved.")
+                return True
+
+            # No Form 2 CSV configured — simple Save / Cancel without validation re-run
+            reply = QMessageBox.question(
+                self,
+                "Save Changes",
+                "Do you want to save your GeoJSON building point changes to disk?",
+                QMessageBox.Save | QMessageBox.Cancel,
+                QMessageBox.Save,
+            )
+            if reply == QMessageBox.Save:
+                ok = self._save_changes(target_val_id=None, skip_rerun=True)
+                if ok and hasattr(self, "_recenter_moved_coords"):
+                    self._recenter_moved_coords.clear()
+                return ok
+            return False
+
+        reply = QMessageBox.question(
+            self,
+            "Save Changes",
+            "Do you want to save your changes to disk?\n\n"
+            "This will update the source file(s) and re-run the current validation check.",
+            QMessageBox.Save | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+
+        if reply == QMessageBox.Save:
+            return self._save_changes(target_val_id)
+        return False
+
+    def _prompt_discard_confirmation(self, target_val_id: Optional[str] = None) -> bool:
+        """
+        Prompt user with Discard / Cancel confirmation when the contextual Discard button is clicked.
+        """
+        if not is_valid_qobject(self):
+            return False
+
+        if not self._has_unsaved_changes():
+            getattr(self, "_update_save_discard_ui_state", lambda: None)()
+            return False
+
+        reply = QMessageBox.question(
+            self,
+            "Discard Changes",
+            "Do you want to discard all unsaved changes?\n\n"
+            "All unsaved edits will be undone and restored to the last saved state.",
+            QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Cancel,
+        )
+
+        if reply == QMessageBox.Discard:
+            return self._discard_changes(target_val_id)
+        return False
+
+    def _revert_table_cells_to_original(self, table: QTableWidget, val_id: Optional[str] = None):
+        """Revert all cells in table to their cached Qt.UserRole + 20 original unedited values."""
+        if not table or not is_valid_qobject(table):
+            return
+        table.setProperty("is_populating", True)
+        was_sorting = table.isSortingEnabled() if hasattr(table, "isSortingEnabled") else False
+        if was_sorting:
+            table.setSortingEnabled(False)
+        try:
+            rule = next((r for r in self._rules if r["id"] == val_id), None) if val_id else None
+            target_cols = [rule["target_column"]] if (rule and rule.get("target_column")) else []
+            for r in range(table.rowCount()):
+                chk_it = table.item(r, 0)
+                if chk_it:
+                    chk_it.setCheckState(Qt.Unchecked)
+                for c in range(1, table.columnCount() - 1):
+                    it = table.item(r, c)
+                    if it:
+                        orig = it.data(Qt.UserRole + 20)
+                        if orig is not None:
+                            it.setText(str(orig))
+                        fname = it.data(Qt.UserRole + 2)
+                        if fname and fname in target_cols:
+                            self._style_table_cell(it, "target")
+                        else:
+                            self._style_table_cell(it, "default")
+                # Reset action cell buttons if present
+                act_w = table.cellWidget(r, table.columnCount() - 1)
+                if act_w:
+                    for btn in act_w.findChildren(QPushButton):
+                        if btn.text() == "Fixed":
+                            btn.setText("Fix")
+                            btn.setEnabled(True)
+                            if hasattr(self, "_style_row_fix_button"):
+                                self._style_row_fix_button(btn, enabled=True, fixed=False)
+                        elif btn.text() == "Deleted":
+                            btn.setText("Delete")
+                            btn.setEnabled(True)
+        finally:
+            if was_sorting and hasattr(table, "setSortingEnabled"):
+                table.setSortingEnabled(True)
+            table.setProperty("is_populating", False)
+
+    def _discard_changes(self, target_val_id: Optional[str] = None, skip_rerun: bool = False) -> bool:
+        """
+        Discard pending in-memory and buffer edits, restoring layers and table to disk state.
+        """
+        if not is_valid_qobject(self):
+            return False
+
+        # 1. Roll back ALL GeoJSON main building layers and reload from original disk file
+        main_layers = (
+            self._find_all_main_building_layers()
+            if hasattr(self, "_find_all_main_building_layers")
+            else ([self._find_existing_main_building_layer()] if hasattr(self, "_find_existing_main_building_layer") else [])
+        )
+        for main_layer in main_layers:
+            if main_layer and main_layer.isValid():
+                try:
+                    if main_layer.isEditable():
+                        main_layer.rollBack()
+                    if hasattr(main_layer, "dataProvider") and main_layer.dataProvider():
+                        main_layer.dataProvider().forceReload()
+                    main_layer.updateExtents()
+                    main_layer.startEditing()
+                    main_layer.triggerRepaint()
+                except Exception:
+                    pass
+
+        # 2. Roll back ALL Form 2 layer edits and reload from original disk file
+        form2_layers = (
+            self._find_all_form2_layers()
+            if hasattr(self, "_find_all_form2_layers")
+            else []
+        )
+        if isinstance(self, CbmsmvDialog) or "_find_existing_form2_layer" in getattr(self, "__dict__", {}):
+            form2_layer = self._find_existing_form2_layer()
+        else:
+            form2_layer = None
+        if form2_layer is None and "_get_or_load_form2_layer" in getattr(self, "__dict__", {}):
+            form2_layer = self._get_or_load_form2_layer()
+        if form2_layer and form2_layer not in form2_layers:
+            form2_layers.insert(0, form2_layer)
+
+        for f2_lyr in form2_layers:
+            if f2_lyr and f2_lyr.isValid():
+                try:
+                    if f2_lyr.isEditable():
+                        f2_lyr.rollBack()
+                    if hasattr(f2_lyr, "dataProvider") and f2_lyr.dataProvider() and getattr(f2_lyr, "providerType", lambda: "ogr")() != "memory":
+                        f2_lyr.dataProvider().forceReload()
+                    f2_lyr.startEditing()
+                    f2_lyr.triggerRepaint()
+                except Exception:
+                    pass
+
+        # 3. Roll back any result layers if modified in edit buffer
+        if hasattr(self, "_result_layers") and self._result_layers:
+            for r_info in self._result_layers.values():
+                if isinstance(r_info, dict):
+                    r_lay = r_info.get("layer")
+                    if r_lay and r_lay.isValid() and r_lay.isEditable() and r_lay.isModified():
+                        try:
+                            r_lay.rollBack()
+                            r_lay.startEditing()
+                        except Exception:
+                            pass
+
+        # 4. Clear pending in-memory Form 2 edits, caches, and table dirty flag
+        self._pending_json_edits.clear()
+        self._has_unsaved_table_edits = False
+        self._clear_move_point_undo_stack()
+        self._cached_f2_index = None
+        self._cached_ref_bldg_index = None
+        if hasattr(self, "_uncommitted_fid_map") and isinstance(self._uncommitted_fid_map, dict):
+            self._uncommitted_fid_map.clear()
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+
+        # 5. Refresh map canvas
+        if self.iface and self.iface.mapCanvas():
+            self.iface.mapCanvas().refresh()
+
+        # 6. Resolve validation ID to re-run and refresh table to disk state
+        val_id = target_val_id
+        results_tab = None
+        try:
+            results_tab = getattr(self, "results_tab_widget", None)
+        except RuntimeError:
+            pass
+
+        if not val_id and results_tab:
+            cur_widget = results_tab.currentWidget()
+            if cur_widget:
+                val_id = cur_widget.property("val_id")
+                if not val_id:
+                    stacked = cur_widget.findChild(QStackedWidget, "stackedCategoryTables")
+                    if stacked and stacked.currentWidget():
+                        val_id = stacked.currentWidget().property("val_id")
+                if not val_id:
+                    combo = cur_widget.findChild(QComboBox, "comboCategoryChecks")
+                    if combo and combo.currentData():
+                        val_id = combo.currentData()
+            if not val_id and self.results_tab_widget.currentIndex() > 0:
+                cur_text = self.results_tab_widget.tabText(self.results_tab_widget.currentIndex())
+                for r in self._rules:
+                    if r["id"] in cur_text:
+                        val_id = r["id"]
+                        break
+
+        # 7. Revert ALL table widgets across all category tabs in-memory as immediate zero-latency feedback
+        try:
+            if hasattr(self, "results_tab_widget") and self.results_tab_widget:
+                for tbl in self.results_tab_widget.findChildren(QTableWidget):
+                    tbl_val_id = None
+                    p_w = tbl.parentWidget()
+                    while p_w is not None and p_w != self.results_tab_widget:
+                        if p_w.property("val_id"):
+                            tbl_val_id = p_w.property("val_id")
+                            break
+                        p_w = p_w.parentWidget()
+                    self._revert_table_cells_to_original(tbl, tbl_val_id or val_id)
+        except Exception:
+            pass
+
+        if getattr(self, "_is_closing", False) or skip_rerun:
+            return True
+
+        discard_msg = "Changes discarded. The files are back to how they were."
+        if val_id:
+            self._rerun_validation_check(
+                val_id,
+                saved_msg=discard_msg,
+                trigger_full_rerun_on_clean=False,
+            )
+        else:
+            self.lbl_footer_status.setText(discard_msg)
+            QMessageBox.information(
+                self,
+                "Changes Discarded",
+                "All unsaved changes were undone.",
+            )
+
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
+        return True
 
     # -----------------------------------------------------------------------
     # Process: Single-Check Validation Re-run & Live Refresh
@@ -1972,7 +8819,7 @@ class CbmsmvDialog(
         layers = self._find_all_main_building_layers()
         return layers[0] if layers else None
 
-    def _get_or_load_main_building_layer(self, silent: bool = False) -> Optional[QgsVectorLayer]:
+    def _get_or_load_main_building_layer(self) -> Optional[QgsVectorLayer]:
         """
         Locate the main Geotagged Building Points layer in the QGIS project matching
         the input file path. If not currently loaded, loads it into the project.
@@ -2015,7 +8862,7 @@ class CbmsmvDialog(
         if fallback_layers:
             return fallback_layers[0]
 
-        if not silent and is_valid_qobject(self):
+        if is_valid_qobject(self):
             QMessageBox.warning(
                 self,
                 "Building Points File Missing",
@@ -2250,7 +9097,6 @@ class CbmsmvDialog(
                     QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable | QDockWidget.DockWidgetClosable
                 )
                 self._dock_widget.closed.connect(self._on_dock_closed)
-                self._dock_widget.resized.connect(self._schedule_responsive_toolbar_sync)
                 self._dock_widget.topLevelChanged.connect(self._on_dock_top_level_changed)
                 self._dock_widget.setStyleSheet(self.styleSheet())
 
@@ -2278,7 +9124,6 @@ class CbmsmvDialog(
                 self.btn_dock.setText("Switch to Window Mode")
                 self.btn_dock.setToolTip("Undock to a floating standalone window (Ctrl+D)")
             self.settings.setValue("cbms_mv/is_docked", True)
-            self._schedule_responsive_toolbar_sync()
         finally:
             self._is_switching_dock = False
 
@@ -2322,7 +9167,6 @@ class CbmsmvDialog(
             if self._central_container and self._central_container.layout():
                 self._central_container.layout().activate()
             self.settings.setValue("cbms_mv/is_docked", False)
-            self._schedule_responsive_toolbar_sync()
             if hasattr(self, "lbl_footer_status") and self.lbl_footer_status:
                 self.lbl_footer_status.setText("")
         finally:
@@ -2355,9 +9199,10 @@ class CbmsmvDialog(
                 self._central_container.update()
             if self._dock_widget and is_valid_qobject(self._dock_widget):
                 w = self._dock_widget.widget()
-                if w and is_valid_qobject(w) and w.layout():
-                    w.layout().activate()
-            self._schedule_responsive_toolbar_sync()
+                if w and is_valid_qobject(w):
+                    w.setGeometry(self._dock_widget.rect())
+                    if w.layout():
+                        w.layout().activate()
         except Exception:
             pass
         if hasattr(self, "lbl_footer_status") and self.lbl_footer_status:
@@ -2510,9 +9355,8 @@ class CbmsmvDialog(
                 except Exception:
                     pass
 
-            # Preserve user's Dock Mode preference across sessions
-            self.settings.setValue("cbms_mv/is_docked", bool(getattr(self, "_is_docked", False)))
             self._is_docked = False
+            self.settings.setValue("cbms_mv/is_docked", False)
 
             if hasattr(self, "_active_review_dock") and self._active_review_dock:
                 dock = self._active_review_dock
