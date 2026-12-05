@@ -50,10 +50,13 @@ class TestPackageStyleLoader(unittest.TestCase):
         self.assertIn("PSA Boundary", role_names)
         self.assertIn("MBI Cases", role_names)
         self.assertIn("Building Points", role_names)
+        self.assertIn("Form 2 Building Points", role_names)
 
     def test_boundary_role_auto_detection(self):
         """Verify role detection identifies boundary layers properly."""
         test_cases = [
+            ("Form 2 (0405601001_shapefile.geojson)", "Form 2 Building Points", "Form 2 Geotagged Points"),
+            ("0405601001_shapefile.geojson", "Form 2 Building Points", "Form 2 Geotagged Points"),
             ("ref_Bacacay_bldg_point", "Building Points", "1. Base Layer Building Points"),
             ("ref_Bacacay_lgu", "LGU Boundary", "ref_province_lgu"),
             ("ref_Bacacay_psa", "PSA Boundary", "ref_province_psa"),
@@ -85,15 +88,17 @@ class TestPackageStyleLoader(unittest.TestCase):
             self.assertIn(geom_code, ("polygon", "unknown"))
 
     def test_layer_tree_priority_order(self):
-        """Verify layer tree hierarchy: building point < mbi_cases < psa / lgu."""
+        """Verify layer tree hierarchy: building point < form 2 building point < mbi_cases < psa / lgu."""
         bldg_prio = self.mod.get_layer_tree_priority("ref_Bacacay_bldg_point")
+        form2_prio = self.mod.get_layer_tree_priority("Form 2 (0405601001_shapefile.geojson)")
         mbi_prio = self.mod.get_layer_tree_priority("ref_mbi_cases")
         psa_prio = self.mod.get_layer_tree_priority("ref_Bacacay_psa")
         lgu_prio = self.mod.get_layer_tree_priority("ref_Bacacay_lgu")
         other_prio = self.mod.get_layer_tree_priority("Google Satellite")
 
-        # Building point is on top (lowest number)
-        self.assertLess(bldg_prio, mbi_prio, "Building points must be above MBI cases")
+        # Building point is on top (lowest number), followed by Form 2 Building Points
+        self.assertLess(bldg_prio, form2_prio, "Building points must be above Form 2 building points")
+        self.assertLess(form2_prio, mbi_prio, "Form 2 building points must be above MBI cases")
         # MBI cases is above PSA and LGU
         self.assertLess(mbi_prio, psa_prio, "MBI cases must be above PSA boundary")
         self.assertLess(mbi_prio, lgu_prio, "MBI cases must be above LGU boundary")

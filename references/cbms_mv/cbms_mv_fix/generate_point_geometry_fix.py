@@ -1130,11 +1130,6 @@ def _run_fix_map_uuid_missing(
             if pos_fid is not None and pos_fid not in active_by_fid:
                 active_by_fid[pos_fid] = (feat, cand_u)
 
-            f_padded = _extract_padded_boundary_codes({}, extra_feat=feat)
-            if f_padded["bsn_geoid"] and _is_regular_bsn(f_padded["bsn"]):
-                if f_padded["bsn_geoid"] not in active_by_bsn_geoid:
-                    active_by_bsn_geoid[f_padded["bsn_geoid"]] = (feat, cand_u)
-
             fx, fy = _extract_feature_xy(feat)
             active_coords_list.append((feat, fx, fy, cand_u))
 
@@ -1147,6 +1142,17 @@ def _run_fix_map_uuid_missing(
                     uncommitted_fid_map[uf_id] = max_positive_fid
     except Exception:
         pass
+
+    # Build O(1) UUID-grouped indexes for fast Reference & Active coordinate matching
+    ref_by_uuid_list: Dict[str, List[Tuple[Any, Optional[float], Optional[float], str]]] = {}
+    for cand_rf, rx, ry, r_u, _ in ref_features_list:
+        if r_u:
+            ref_by_uuid_list.setdefault(r_u.strip().lower(), []).append((cand_rf, rx, ry, r_u))
+
+    active_coords_by_uuid: Dict[str, List[Tuple[Any, Optional[float], Optional[float], str]]] = {}
+    for cand_feat, feat_x, feat_y, cand_uuid in active_coords_list:
+        if cand_uuid:
+            active_coords_by_uuid.setdefault(cand_uuid.strip().lower(), []).append((cand_feat, feat_x, feat_y, cand_uuid))
 
     # 2. Validation & Reference Layer Enrichment:
     # Check if valid coordinates (x_current, y_current) are present, or recover from Reference Layer / existing feature
@@ -1167,12 +1173,10 @@ def _run_fix_map_uuid_missing(
 
         # Match in Reference Layer (*_bldg_point) when BOTH selected map_uuid AND 5 digits after the dot match
         ref_feat = None
-        if clean_uuid and _is_valid_coord(x) and _is_valid_coord(y) and ref_features_list:
-            for cand_rf, rx, ry, r_u, _ in ref_features_list:
+        if clean_uuid and _is_valid_coord(x) and _is_valid_coord(y) and ref_by_uuid_list:
+            for cand_rf, rx, ry, _r_u in ref_by_uuid_list.get(clean_uuid.strip().lower(), ()):
                 if (
-                    r_u
-                    and r_u.strip().lower() == clean_uuid.strip().lower()
-                    and _same_5_digits_after_dot(rx, float(x))
+                    _same_5_digits_after_dot(rx, float(x))
                     and _same_5_digits_after_dot(ry, float(y))
                 ):
                     ref_feat = cand_rf
@@ -1474,11 +1478,9 @@ def _run_fix_map_uuid_missing(
                             matched_existing_feat = c_feat
                             break
                     if not matched_existing_uuid:
-                        for cand_feat, feat_x, feat_y, cand_uuid in active_coords_list:
+                        for cand_feat, feat_x, feat_y, _cand_uuid in active_coords_by_uuid.get(clean_u_low, ()):
                             if (
-                                cand_uuid
-                                and cand_uuid.strip().lower() == clean_u_low
-                                and _same_5_digits_after_dot(feat_x, x)
+                                _same_5_digits_after_dot(feat_x, x)
                                 and _same_5_digits_after_dot(feat_y, y)
                             ):
                                 matched_existing_uuid = clean_uuid.strip()
@@ -1763,8 +1765,8 @@ def _run_fix_map_uuid_missing(
                 dlg.iface.mapCanvas().refresh()
             except Exception:
                 pass
-    elif active_layer.isEditable():
-        active_layer.rollBack()
+    # Note: Do NOT rollBack() active_layer when fixed_count == 0; destroyEditCommand() already
+    # reverted this command without wiping prior unsaved user edits.
 
     if fixed_count == 0 and failed_rows:
         bad_r, bad_x, bad_y = failed_rows[0]

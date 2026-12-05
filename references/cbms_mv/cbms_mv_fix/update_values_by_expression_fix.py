@@ -200,6 +200,7 @@ def _populate_feature_attrs_from_table(
     for c_idx, f_idx, f_type in col_map:
         cell = table.item(row, c_idx)
         if cell is None:
+            feat.setAttribute(f_idx, NULL)
             continue
         txt = cell.text().strip()
         if txt == "" or txt.upper() == "NULL":
@@ -953,7 +954,9 @@ def _execute_update_values_by_expression(
                 if pending_edits is not None:
                     df_fid = meta["df_fid"]
                     disk_uuid = meta["orig_df_uuid"] or meta["orig_map_uuid"]
-                    rec_k = f"fid_{df_fid}" if df_fid is not None else f"uuid_{disk_uuid}"
+                    rec_k = f"fid_{df_fid}" if df_fid is not None else (f"uuid_{disk_uuid}" if disk_uuid else None)
+                    if rec_k is None:
+                        continue
                     if rec_k not in pending_edits:
                         pending_edits[rec_k] = {
                             "df_fid": df_fid,
@@ -1039,7 +1042,11 @@ def _execute_update_values_by_expression(
             preview_errs += f"\n...and {len(errors) - 5} more error(s)."
         msg += f"\n\nEvaluation error(s):\n{preview_errs}"
 
-    if dialog and hasattr(dialog, "lbl_footer_status") and is_valid_qobject(dialog.lbl_footer_status):
+    if dialog and hasattr(dialog, "_finish_process_progress"):
+        dialog._finish_process_progress(
+            f"Updated '{target_col_name}' on {updated_count} row(s) via expression (Press Ctrl+S to save)"
+        )
+    elif dialog and hasattr(dialog, "lbl_footer_status") and is_valid_qobject(dialog.lbl_footer_status):
         dialog.lbl_footer_status.setText(
             f"Updated '{target_col_name}' on {updated_count} row(s) via expression (Press Ctrl+S to save)"
         )

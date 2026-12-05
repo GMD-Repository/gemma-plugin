@@ -640,6 +640,7 @@ def _run_fix_update_point_geometry(
             if reply != QMessageBox.Yes:
                 return {
                     "success": False,
+                    "cancelled": True,
                     "message": "Point geometry update was cancelled by the user.",
                     "fixed_count": 0,
                     "updated_values": {},
@@ -760,13 +761,6 @@ def _run_fix_update_point_geometry(
             active_layer.triggerRepaint()
             if error_layer and error_layer.isValid() and error_layer != active_layer:
                 error_layer.triggerRepaint()
-            if dialog and hasattr(dialog, "iface") and dialog.iface and hasattr(dialog.iface, "mapCanvas"):
-                canvas = dialog.iface.mapCanvas()
-                if canvas:
-                    try:
-                        canvas.refresh()
-                    except Exception:
-                        pass
         else:
             msg = (
                 "No matching spatial features were found in the Building Points layer "

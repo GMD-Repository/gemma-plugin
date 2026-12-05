@@ -135,6 +135,10 @@ FIX_REGISTRY = {
         "name": EA_FIX_NAME,
         "description": EA_FIX_DESCRIPTION,
     },
+    BSN_FIX_ID: {
+        "name": BSN_FIX_NAME,
+        "description": BSN_FIX_DESCRIPTION,
+    },
     HP_1A_FIX_ID: {
         "name": HP_1A_FIX_NAME,
         "description": HP_1A_FIX_DESCRIPTION,
@@ -306,7 +310,14 @@ def run_fix(
     elif any(k in clean for k in ("delete_selected", "soft_delete", "delete_features")):
         handler = delete_run_fix
     else:
-        handler = _FIX_DISPATCH.get(val_id, _run_fix_ea_geocode)
+        handler = _FIX_DISPATCH.get(val_id)
+        if handler is None:
+            return {
+                "success": False,
+                "fixed_count": 0,
+                "updated_values": {},
+                "message": f"No automatic fix is registered for '{val_id}'.",
+            }
 
     return handler(
         main_layer,

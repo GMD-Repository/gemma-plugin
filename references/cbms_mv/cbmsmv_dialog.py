@@ -56,7 +56,7 @@ except ImportError:
     QgsRubberBand = None
     QgsMapToolPan = None
     QgsMapToolEmitPoint = None
-from qgis.PyQt.QtCore import Qt, QTimer, pyqtSignal, QSize, QEvent, QObject, QVariant, QPoint
+from qgis.PyQt.QtCore import Qt, QTimer, pyqtSignal, QSize, QEvent, QEventLoop, QObject, QVariant, QPoint
 from qgis.PyQt.QtGui import QIcon, QColor, QBrush, QFont, QTextCursor, QKeySequence, QPalette, QCursor
 from qgis.PyQt.QtWidgets import (
     QDialog,
@@ -91,6 +91,7 @@ from qgis.PyQt.QtWidgets import (
     QDockWidget,
     QComboBox,
     QMenu,
+    QStyle,
 )
 try:
     from qgis.PyQt.QtWidgets import QAction, QActionGroup
@@ -467,16 +468,17 @@ class CbmsmvDockWidget(QDockWidget):
         super().__init__(title, parent)
 
     def resizeEvent(self, event):
-        """Ensure contained widget recalibrates dynamic frame dimensions when dock/floating window is resized."""
+        """Ensure contained widget recalibrates dynamic layout without overlapping the dock title bar."""
         super().resizeEvent(event)
         try:
             w = self.widget()
             if w and is_valid_qobject(w):
-                w.setGeometry(self.rect())
                 if w.layout():
                     w.layout().activate()
                 w.updateGeometry()
-                w.update()
+            cb = getattr(self, "_on_resized_callback", None)
+            if callable(cb):
+                cb()
         except Exception:
             pass
 
@@ -553,40 +555,47 @@ class CbmsmvDialog(QDialog):
         self.context = QgsProcessingContext()
         self.context.setProject(self.project)
 
-        # Scoped Ctrl+S shortcut for saving changes without conflicting with QGIS global shortcuts
-        self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
-        self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self._save_shortcut.activated.connect(self._on_shortcut_save)
-
-        # Scoped Recenter Points & Map View shortcuts
-        self._recenter_next_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
-        self._recenter_next_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self._recenter_next_shortcut.activated.connect(lambda: self._recenter_step_row(1))
-
-        self._recenter_prev_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Space"), self)
-        self._recenter_prev_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self._recenter_prev_shortcut.activated.connect(lambda: self._recenter_step_row(-1))
-
-        self._move_point_shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
-        self._move_point_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self._move_point_shortcut.activated.connect(self._on_shortcut_toggle_move_point)
-
-        # Scoped Keyboard Shortcuts Cheat-Sheet triggers (F1 and Ctrl+/)
-        self._shortcuts_f1 = QShortcut(QKeySequence("F1"), self)
-        self._shortcuts_f1.setContext(Qt.WidgetWithChildrenShortcut)
-        self._shortcuts_f1.activated.connect(self._show_shortcuts_dialog)
-
-        self._shortcuts_slash = QShortcut(QKeySequence("Ctrl+/"), self)
-        self._shortcuts_slash.setContext(Qt.WidgetWithChildrenShortcut)
-        self._shortcuts_slash.activated.connect(self._show_shortcuts_dialog)
-
-        # Scoped 1-click Auto-Style Layers shortcut (Package Style Loader)
-        self._auto_style_shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), self)
-        self._auto_style_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self._auto_style_shortcut.activated.connect(lambda: self._quick_auto_style_layers(reorder=False))
+        self._move_point_undo_stack: List[Dict[str, Any]] = []
 
         self._setup_dialog_icon()
         self._init_ui()
+
+        # Parent all shortcuts to _central_container so they keep working in both Window Mode AND Dock Mode
+        _sc_parent = getattr(self, "_central_container", self) or self
+        _sc_parent.installEventFilter(self)
+
+        self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), _sc_parent)
+        self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._save_shortcut.activated.connect(self._on_shortcut_save)
+
+        self._recenter_next_shortcut = QShortcut(QKeySequence("Ctrl+Space"), _sc_parent)
+        self._recenter_next_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._recenter_next_shortcut.activated.connect(lambda: self._recenter_step_row(1))
+
+        self._recenter_prev_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Space"), _sc_parent)
+        self._recenter_prev_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._recenter_prev_shortcut.activated.connect(lambda: self._recenter_step_row(-1))
+
+        self._move_point_shortcut = QShortcut(QKeySequence("Ctrl+M"), _sc_parent)
+        self._move_point_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._move_point_shortcut.activated.connect(self._on_shortcut_toggle_move_point)
+
+        self._undo_move_shortcut = QShortcut(QKeySequence("Ctrl+Z"), _sc_parent)
+        self._undo_move_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._undo_move_shortcut.activated.connect(self._on_shortcut_undo_move)
+
+        self._shortcuts_f1 = QShortcut(QKeySequence("F1"), _sc_parent)
+        self._shortcuts_f1.setContext(Qt.WidgetWithChildrenShortcut)
+        self._shortcuts_f1.activated.connect(self._show_shortcuts_dialog)
+
+        self._shortcuts_slash = QShortcut(QKeySequence("Ctrl+/"), _sc_parent)
+        self._shortcuts_slash.setContext(Qt.WidgetWithChildrenShortcut)
+        self._shortcuts_slash.activated.connect(self._show_shortcuts_dialog)
+
+        self._auto_style_shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), _sc_parent)
+        self._auto_style_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._auto_style_shortcut.activated.connect(lambda: self._quick_auto_style_layers(reorder=False))
+
         self._apply_styling()
         self._load_saved_settings()
         self.refresh_rules()
@@ -1077,28 +1086,71 @@ class CbmsmvDialog(QDialog):
 
         return bar
 
+    def _schedule_responsive_toolbar_sync(self) -> None:
+        """Debounced post-layout sync so maximize/restore/splitter transitions settle to final widths."""
+        if not is_valid_qobject(self):
+            return
+        if not hasattr(self, "_responsive_sync_timer") or not is_valid_qobject(self._responsive_sync_timer):
+            self._responsive_sync_timer = QTimer(self)
+            self._responsive_sync_timer.setSingleShot(True)
+            self._responsive_sync_timer.setInterval(20)
+            self._responsive_sync_timer.timeout.connect(self._update_top_bar_responsive_mode)
+        self._responsive_sync_timer.start()
+
+    def _is_responsive_compact(self) -> bool:
+        """Return True when the dialog/dock is narrow enough that header toolbars should use icon-only mode."""
+        if getattr(self, "_is_docked", False) and getattr(self, "_dock_widget", None) and is_valid_qobject(self._dock_widget):
+            eff_width = self._dock_widget.width()
+            is_max = False
+        else:
+            eff_width = self.width()
+            is_max = bool(self.isMaximized() or self.isFullScreen())
+        return (not is_max) and (eff_width < 1140)
+
     def _update_top_bar_responsive_mode(self) -> None:
         """
         Switch top-bar buttons between icon-only (compact) and icon+text (expanded)
-        based on dialog/dock width and maximized/fullscreen state.
+        based on dialog/dock width and maximized/fullscreen state, synced with Map View header.
         """
         if not is_valid_qobject(self) or not hasattr(self, "_top_bar_buttons"):
             return
+        if not getattr(self, "_is_docked", False) and self.isMinimized():
+            return
         try:
-            if getattr(self, "_is_docked", False) and getattr(self, "_dock_widget", None) and is_valid_qobject(self._dock_widget):
-                eff_width = self._dock_widget.width()
-                is_max = False
-            else:
-                eff_width = self.width()
-                is_max = bool(self.isMaximized() or self.isFullScreen())
+            compact = self._is_responsive_compact()
+            if compact != getattr(self, "_top_bar_compact_mode", None):
+                self._top_bar_compact_mode = compact
+                style_mode = Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon
+                for btn in self._top_bar_buttons:
+                    if not is_valid_qobject(btn):
+                        continue
+                    btn.setToolButtonStyle(style_mode)
+                    btn.setProperty("compact", compact)
+                    st = btn.style()
+                    if st:
+                        st.unpolish(btn)
+                        st.polish(btn)
+            self._update_preview_header_responsive_mode()
+        except Exception:
+            pass
 
-            compact = (not is_max) and (eff_width < 980)
-            if compact == getattr(self, "_top_bar_compact_mode", None):
+    def _update_preview_header_responsive_mode(self) -> None:
+        """Switch Map View header buttons in sync with the top bar (and keep compact if splitter is dragged narrow)."""
+        if not is_valid_qobject(self) or not hasattr(self, "_preview_header_buttons"):
+            return
+        if not getattr(self, "_is_docked", False) and self.isMinimized():
+            return
+        panel = getattr(self, "_preview_panel", None)
+        if panel is None or not is_valid_qobject(panel) or not panel.isVisible():
+            return
+        try:
+            panel_w = panel.width()
+            compact = self._is_responsive_compact() or (panel_w > 0 and panel_w < 430)
+            if compact == getattr(self, "_preview_header_compact_mode", None):
                 return
-
-            self._top_bar_compact_mode = compact
+            self._preview_header_compact_mode = compact
             style_mode = Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon
-            for btn in self._top_bar_buttons:
+            for btn in self._preview_header_buttons:
                 if not is_valid_qobject(btn):
                     continue
                 btn.setToolButtonStyle(style_mode)
@@ -1328,6 +1380,7 @@ class CbmsmvDialog(QDialog):
             cfg_icon = QgsApplication.getThemeIcon("mActionOptions.svg")
             if not cfg_icon.isNull():
                 self.btn_header_config.setIcon(cfg_icon)
+            self.btn_header_config.setToolTip("Open Configuration & Input Settings")
         self._reset_recenter_header_button()
 
     def _switch_to_recenter(self):
@@ -1345,6 +1398,7 @@ class CbmsmvDialog(QDialog):
             cfg_icon = QgsApplication.getThemeIcon("mActionOptions.svg")
             if not cfg_icon.isNull():
                 self.btn_header_config.setIcon(cfg_icon)
+            self.btn_header_config.setToolTip("Open Configuration & Input Settings")
         self._refresh_deleted_records_button()
         if hasattr(self, "_preview_panel") and not self._preview_panel.isVisible():
             self._toggle_feature_preview(force_visible=True)
@@ -1744,7 +1798,11 @@ class CbmsmvDialog(QDialog):
         Fast, NoGeometry query returning (main_layer, list of soft-deleted features where is_deleted is True).
         Uses native QgsFeatureRequest expression filtering + NoGeometry + attribute subset to avoid lag.
         """
-        main_layer = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+        main_layer = (
+            self._get_or_load_main_building_layer(show_warning=False)
+            if hasattr(self, "_get_or_load_main_building_layer")
+            else None
+        )
         if not main_layer or not main_layer.isValid():
             return None, []
 
@@ -1761,7 +1819,7 @@ class CbmsmvDialog(QDialog):
         req = QgsFeatureRequest()
         req.setFlags(QgsFeatureRequest.NoGeometry)
         req.setFilterExpression(
-            f'"{del_col}" IS TRUE OR lower(to_string("{del_col}")) IN (\'true\', \'1\', \'t\', \'yes\', \'deleted\')'
+            f'"{del_col}" IS TRUE OR lower(to_string("{del_col}")) IN (\'true\', \'1\', \'1.0\', \'t\', \'yes\', \'y\', \'deleted\')'
         )
         if count_only and del_idx != -1:
             req.setSubsetOfAttributes([del_idx])
@@ -1902,20 +1960,41 @@ class CbmsmvDialog(QDialog):
                 color: {colors['danger_active_text']};
             }}
         """)
-        self._btn_deleted_discard.clicked.connect(
-            lambda: (self._prompt_discard_confirmation(), self._populate_deleted_page())
-            if hasattr(self, "_prompt_discard_confirmation")
-            else None
-        )
+        def _on_deleted_discard_clicked():
+            if hasattr(self, "_prompt_discard_confirmation") and self._prompt_discard_confirmation():
+                self._populate_deleted_page()
+
+        self._btn_deleted_discard.clicked.connect(_on_deleted_discard_clicked)
         toolbar.addWidget(self._btn_deleted_discard)
 
         self._btn_deleted_save = QPushButton("Save Changes", page)
         self._btn_deleted_save.setObjectName("btnSaveChanges")
-        save_ic = QgsApplication.getThemeIcon("mActionFileSave.svg")
+        save_ic = QgsApplication.getThemeIcon("mActionSaveEdits.svg")
         if not save_ic.isNull():
             self._btn_deleted_save.setIcon(save_ic)
         self._btn_deleted_save.setCursor(Qt.PointingHandCursor)
+        self._btn_deleted_save.setToolTip("Save restored building point changes to disk (Ctrl+S)")
         self._btn_deleted_save.setEnabled(False)
+        self._btn_deleted_save.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                font-weight: bold;
+                padding: 5px 12px;
+                border-radius: 4px;
+                border: 1px solid {colors['accent_light_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
         toolbar.addWidget(self._btn_deleted_save)
 
         toolbar.addStretch(1)
@@ -2069,7 +2148,20 @@ class CbmsmvDialog(QDialog):
             _sync_restore_btn()
 
         def _on_restore_clicked():
-            self._start_process_progress("Restoring selected deleted features...", maximum=100, initial=25)
+            t = self._deleted_table
+            _restore_total = 0
+            if is_valid_qobject(t):
+                for _r in range(t.rowCount()):
+                    if t.isRowHidden(_r):
+                        continue
+                    _it0 = t.item(_r, 0)
+                    if _it0 is not None and _it0.checkState() == Qt.Checked:
+                        _restore_total += 1
+            self._start_process_progress(
+                "Restoring selected deleted features...",
+                initial=0,
+                total_items=max(_restore_total, 1),
+            )
             try:
                 from .cbms_mv_fix.delete_selected_features_fix import restore_selected_features
                 restore_selected_features(
@@ -2080,17 +2172,10 @@ class CbmsmvDialog(QDialog):
             finally:
                 self._finish_process_progress()
 
-        def _on_save_clicked():
-            if self._save_changes(skip_rerun=True):
-                self._populate_deleted_page()
-                rem = self._deleted_table.rowCount()
-                QMessageBox.information(
-                    self,
-                    "Restored & Saved",
-                    "Restored feature(s) have been saved to Building Points (.geojson).\n"
-                    f"Remaining soft-deleted feature(s): {rem:,}.\n\n"
-                    "Re-run validation to include the restored feature(s) in the latest checks.",
-                )
+        self._deleted_filter_timer = QTimer(page)
+        self._deleted_filter_timer.setSingleShot(True)
+        self._deleted_filter_timer.setInterval(150)
+        self._deleted_filter_timer.timeout.connect(lambda: _on_del_filter(self._edit_deleted_filter.text()))
 
         self._deleted_table.itemChanged.connect(_on_del_item_changed)
         self._deleted_table.itemClicked.connect(_on_del_row_clicked)
@@ -2098,8 +2183,8 @@ class CbmsmvDialog(QDialog):
         self._deleted_table.horizontalHeader().sectionClicked.connect(lambda col: _on_del_select_all() if col == 0 else None)
         self._btn_deleted_select_all.clicked.connect(_on_del_select_all)
         self._btn_deleted_restore.clicked.connect(_on_restore_clicked)
-        self._btn_deleted_save.clicked.connect(_on_save_clicked)
-        self._edit_deleted_filter.textChanged.connect(_on_del_filter)
+        self._btn_deleted_save.clicked.connect(lambda: self._prompt_save_confirmation(None))
+        self._edit_deleted_filter.textChanged.connect(lambda _t: self._deleted_filter_timer.start())
 
         layout.addWidget(self._deleted_table, stretch=1)
         return page
@@ -2179,7 +2264,11 @@ class CbmsmvDialog(QDialog):
             )
             self._btn_deleted_select_all.setText("Select All")
             self._btn_deleted_select_all.setEnabled(len(deleted_feats) > 0)
-            self._edit_deleted_filter.clear()
+            prev_f_blk = self._edit_deleted_filter.blockSignals(True)
+            try:
+                self._edit_deleted_filter.clear()
+            finally:
+                self._edit_deleted_filter.blockSignals(prev_f_blk)
         finally:
             t.setSortingEnabled(True)
             t.setProperty("is_populating", False)
@@ -2234,7 +2323,11 @@ class CbmsmvDialog(QDialog):
         self._edit_recenter_filter.setPlaceholderText("Filter FID, map_uuid, ea_geocode, bsn, remarks...")
         self._edit_recenter_filter.setClearButtonEnabled(True)
         self._edit_recenter_filter.setMinimumWidth(160)
-        self._edit_recenter_filter.textChanged.connect(self._apply_recenter_filter)
+        self._recenter_filter_timer = QTimer(page)
+        self._recenter_filter_timer.setSingleShot(True)
+        self._recenter_filter_timer.setInterval(150)
+        self._recenter_filter_timer.timeout.connect(self._apply_recenter_filter)
+        self._edit_recenter_filter.textChanged.connect(lambda _t: self._recenter_filter_timer.start())
         toolbar.addWidget(self._edit_recenter_filter, stretch=1)
 
         self._combo_recenter_state = QComboBox(page)
@@ -2366,11 +2459,21 @@ class CbmsmvDialog(QDialog):
         return page
 
     def _on_recenter_discard_clicked(self) -> None:
-        """Discard unsaved GeoJSON edits from Recenter Points and refresh table coordinates."""
+        """Discard unsaved GeoJSON edits from Recenter Points and refresh table coordinates & Map View."""
         if self._prompt_discard_confirmation(None):
             if hasattr(self, "_recenter_moved_coords"):
                 self._recenter_moved_coords.clear()
+            if hasattr(self, "_recenter_states") and isinstance(self._recenter_states, dict):
+                for _k in [k for k, v in self._recenter_states.items() if str(v).strip().lower() == "moved"]:
+                    self._recenter_states.pop(_k, None)
             self._populate_recenter_page()
+            if self._is_builtin_map_view_visible():
+                if self._preview_rb_selected is not None and is_valid_qobject(self._preview_rb_selected):
+                    self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
+                if self._preview_rb_ring is not None and is_valid_qobject(self._preview_rb_ring):
+                    self._preview_rb_ring.reset(QgsWkbTypes.PointGeometry)
+                if self._preview_canvas is not None and is_valid_qobject(self._preview_canvas):
+                    self._preview_canvas.refresh()
 
     def _sync_recentered_coords_to_form2(
         self,
@@ -2603,7 +2706,7 @@ class CbmsmvDialog(QDialog):
         for feat in main_layer.getFeatures(req):
             if del_idx != -1:
                 dv = feat.attribute(del_idx)
-                if dv is True or (dv is not None and dv != NULL and str(dv).strip().lower() in ("true", "1", "t", "yes", "deleted")):
+                if dv is True or (dv is not None and dv != NULL and str(dv).strip().lower() in ("true", "1", "1.0", "t", "yes", "y", "deleted")):
                     continue
             fid_int = int(feat.id())
             def _fmt(idx: int) -> str:
@@ -2670,7 +2773,6 @@ class CbmsmvDialog(QDialog):
                 table.setItem(r, 7, rem_item)
         finally:
             table.setSortingEnabled(True)
-            table.sortItems(1, Qt.AscendingOrder)
             table.setUpdatesEnabled(True)
             table.setProperty("is_populating", False)
 
@@ -2683,8 +2785,14 @@ class CbmsmvDialog(QDialog):
         table.setColumnWidth(5, 105)
         table.setColumnWidth(6, 105)
 
-        self._apply_recenter_filter()
-        self._update_recenter_progress_label()
+        has_active_filter = bool(
+            (hasattr(self, "_edit_recenter_filter") and self._edit_recenter_filter.text().strip())
+            or (hasattr(self, "_combo_recenter_state") and self._combo_recenter_state.currentData() != "all")
+        )
+        if has_active_filter:
+            self._apply_recenter_filter()
+        else:
+            self._update_recenter_progress_label()
 
     def _apply_recenter_state_style(self, item: QTableWidgetItem, state: str) -> None:
         """Apply subtle status color to the Recenter table State cell."""
@@ -2751,25 +2859,29 @@ class CbmsmvDialog(QDialog):
         )
 
     def _apply_recenter_filter(self, *_args) -> None:
-        """Filter Recenter Points rows by text query and session state."""
+        """Filter Recenter Points rows by text query and session state (batched UI updates)."""
         table = getattr(self, "_recenter_table", None)
         if table is None or not is_valid_qobject(table):
             return
         search_txt = self._edit_recenter_filter.text().strip().lower() if hasattr(self, "_edit_recenter_filter") else ""
         state_mode = self._combo_recenter_state.currentData() if hasattr(self, "_combo_recenter_state") else "all"
-        for r in range(table.rowCount()):
-            st_item = table.item(r, 0)
-            st_val = st_item.text().strip().lower() if st_item else "pending"
-            match_state = (state_mode == "all") or (st_val == state_mode)
-            match_text = True
-            if search_txt:
-                match_text = False
-                for c in range(1, table.columnCount()):
-                    it = table.item(r, c)
-                    if it and search_txt in it.text().lower():
-                        match_text = True
-                        break
-            table.setRowHidden(r, not (match_state and match_text))
+        table.setUpdatesEnabled(False)
+        try:
+            for r in range(table.rowCount()):
+                st_item = table.item(r, 0)
+                st_val = st_item.text().strip().lower() if st_item else "pending"
+                match_state = (state_mode == "all") or (st_val == state_mode)
+                match_text = True
+                if search_txt:
+                    match_text = False
+                    for c in range(1, table.columnCount()):
+                        it = table.item(r, c)
+                        if it and search_txt in it.text().lower():
+                            match_text = True
+                            break
+                table.setRowHidden(r, not (match_state and match_text))
+        finally:
+            table.setUpdatesEnabled(True)
         self._update_recenter_progress_label()
 
     def _recenter_focus_row(self, row: int) -> None:
@@ -2831,12 +2943,28 @@ class CbmsmvDialog(QDialog):
             return
 
         cur_row = table.currentRow()
+        target_fid = None
         if cur_row in visible_rows:
-            if delta > 0:
-                self._mark_recenter_row_state(cur_row, "Reviewed")
             pos = visible_rows.index(cur_row)
             next_pos = max(0, min(len(visible_rows) - 1, pos + delta))
+            next_item = table.item(visible_rows[next_pos], 0)
+            target_fid = next_item.data(Qt.UserRole + 1) if next_item is not None else None
+            if delta > 0:
+                was_sort = table.isSortingEnabled()
+                if was_sort:
+                    table.setSortingEnabled(False)
+                try:
+                    self._mark_recenter_row_state(cur_row, "Reviewed")
+                finally:
+                    if was_sort:
+                        table.setSortingEnabled(True)
             target_row = visible_rows[next_pos]
+            if target_fid is not None:
+                for _r in range(table.rowCount()):
+                    _it = table.item(_r, 0)
+                    if _it is not None and _it.data(Qt.UserRole + 1) == target_fid:
+                        target_row = _r
+                        break
         else:
             target_row = visible_rows[0] if delta >= 0 else visible_rows[-1]
 
@@ -2876,96 +3004,113 @@ class CbmsmvDialog(QDialog):
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
-        # Header Row: Title + Move Point toggle + Close button
+        # Header Row: Title + Responsive Tool Buttons (icon-only when narrow, icon+text when wide)
         hdr_row = QHBoxLayout()
-        hdr_row.setSpacing(6)
+        hdr_row.setSpacing(5)
         lbl_hdr = QLabel("Map View")
         lbl_hdr.setStyleSheet(f"font-weight: bold; font-size: 12px; color: {colors['title']}; border: none;")
         hdr_row.addWidget(lbl_hdr)
         hdr_row.addStretch(1)
 
-        self._btn_preview_move_point = QPushButton("Move Point")
+        preview_tool_btn_qss = f"""
+            QToolButton {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 5px;
+                padding: 3px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QToolButton[compact="true"] {{
+                padding: 3px;
+                min-width: 28px;
+            }}
+            QToolButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+                border-color: {colors['border_focus']};
+            }}
+            QToolButton:checked {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                border-color: {colors['accent_light_border']};
+            }}
+            QToolButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """
+
+        self._btn_preview_move_point = QToolButton()
+        self._btn_preview_move_point.setText("Move Point")
+        self._btn_preview_move_point.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self._btn_preview_move_point.setCheckable(True)
         self._btn_preview_move_point.setCursor(Qt.PointingHandCursor)
-        self._btn_preview_move_point.setFixedHeight(24)
+        self._btn_preview_move_point.setFixedHeight(28)
         move_ic = QgsApplication.getThemeIcon("mActionMoveVertex.svg")
         if move_ic.isNull():
             move_ic = QgsApplication.getThemeIcon("mActionCapturePoint.svg")
         if not move_ic.isNull():
             self._btn_preview_move_point.setIcon(move_ic)
-            self._btn_preview_move_point.setIconSize(QSize(14, 14))
+            self._btn_preview_move_point.setIconSize(QSize(15, 15))
         self._btn_preview_move_point.setToolTip(
-            "Toggle Move Point mode: click anywhere on the Map View to move the currently selected point "
-            "and automatically update its longitude and latitude columns."
+            "Move Point (Ctrl+M): Left-click to move the selected point; "
+            "Right-click another point to switch selection; Esc to exit."
         )
-        self._btn_preview_move_point.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {colors['surface_elevated']};
-                color: {colors['text_primary']};
-                border: 1px solid {colors['border']};
-                border-radius: 4px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{
-                background-color: {colors['surface_hover']};
-                color: {colors['title']};
-            }}
-            QPushButton:checked {{
-                background-color: {colors['accent']};
-                color: #FFFFFF;
-                border-color: {colors['accent']};
-            }}
-        """)
+        self._btn_preview_move_point.setStyleSheet(preview_tool_btn_qss)
         self._btn_preview_move_point.toggled.connect(self._on_preview_move_point_toggled)
         hdr_row.addWidget(self._btn_preview_move_point)
 
-        self._btn_preview_reset_zoom = QPushButton("Reset Zoom")
+        self._btn_preview_undo_move = QToolButton()
+        self._btn_preview_undo_move.setText("Undo")
+        self._btn_preview_undo_move.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self._btn_preview_undo_move.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_undo_move.setFixedHeight(28)
+        self._btn_preview_undo_move.setEnabled(False)
+        undo_ic = QgsApplication.getThemeIcon("mActionUndo.svg")
+        if not undo_ic.isNull():
+            self._btn_preview_undo_move.setIcon(undo_ic)
+            self._btn_preview_undo_move.setIconSize(QSize(15, 15))
+        self._btn_preview_undo_move.setToolTip("Undo last point move (Ctrl+Z)")
+        self._btn_preview_undo_move.setStyleSheet(preview_tool_btn_qss)
+        self._btn_preview_undo_move.clicked.connect(self._on_preview_undo_move)
+        hdr_row.addWidget(self._btn_preview_undo_move)
+
+        self._btn_preview_reset_zoom = QToolButton()
+        self._btn_preview_reset_zoom.setText("Reset Zoom")
+        self._btn_preview_reset_zoom.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self._btn_preview_reset_zoom.setCursor(Qt.PointingHandCursor)
-        self._btn_preview_reset_zoom.setFixedHeight(24)
+        self._btn_preview_reset_zoom.setFixedHeight(28)
         rz_ic = QgsApplication.getThemeIcon("mActionZoomToSelected.svg")
         if rz_ic.isNull():
             rz_ic = QgsApplication.getThemeIcon("mActionZoomIn.svg")
         if not rz_ic.isNull():
             self._btn_preview_reset_zoom.setIcon(rz_ic)
-            self._btn_preview_reset_zoom.setIconSize(QSize(13, 13))
+            self._btn_preview_reset_zoom.setIconSize(QSize(15, 15))
         self._btn_preview_reset_zoom.setToolTip(
-            "Reset Map View zoom back to the default ~45 m close-up around the selected point"
+            "Reset Zoom — return to the default ~45 m close-up around the selected point"
         )
-        self._btn_preview_reset_zoom.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {colors['surface_elevated']};
-                color: {colors['text_primary']};
-                border: 1px solid {colors['border']};
-                border-radius: 4px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{
-                background-color: {colors['surface_hover']};
-                color: {colors['title']};
-            }}
-        """)
+        self._btn_preview_reset_zoom.setStyleSheet(preview_tool_btn_qss)
         self._btn_preview_reset_zoom.clicked.connect(self._reset_preview_zoom)
         hdr_row.addWidget(self._btn_preview_reset_zoom)
 
         # Compact Split Button for 1-click Auto-Style & Full Package Style Loader
         self._btn_preview_styles = QToolButton()
         self._btn_preview_styles.setText("Styles")
-        self._btn_preview_styles.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._btn_preview_styles.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self._btn_preview_styles.setPopupMode(QToolButton.MenuButtonPopup)
         self._btn_preview_styles.setCursor(Qt.PointingHandCursor)
-        self._btn_preview_styles.setFixedHeight(24)
+        self._btn_preview_styles.setFixedHeight(28)
         st_ic = QgsApplication.getThemeIcon("symbology.svg")
         if st_ic.isNull():
             st_ic = QgsApplication.getThemeIcon("mActionStyleManager.svg")
         if not st_ic.isNull():
             self._btn_preview_styles.setIcon(st_ic)
-            self._btn_preview_styles.setIconSize(QSize(13, 13))
+            self._btn_preview_styles.setIconSize(QSize(15, 15))
         self._btn_preview_styles.setToolTip(
-            "Click to auto-style all loaded layers with official QML styles (Ctrl+Shift+L).\n"
+            "Styles — Click to auto-style all loaded layers with official QML styles (Ctrl+Shift+L).\n"
             "Click the arrow to open the Full Style Loader."
         )
         self._btn_preview_styles.setStyleSheet(f"""
@@ -2973,20 +3118,25 @@ class CbmsmvDialog(QDialog):
                 background-color: {colors['surface_elevated']};
                 color: {colors['text_primary']};
                 border: 1px solid {colors['border']};
-                border-radius: 4px;
-                padding: 2px 18px 2px 8px;
+                border-radius: 5px;
+                padding: 3px 18px 3px 8px;
                 font-size: 11px;
                 font-weight: 600;
+            }}
+            QToolButton[compact="true"] {{
+                padding: 3px 16px 3px 6px;
+                min-width: 24px;
             }}
             QToolButton:hover {{
                 background-color: {colors['surface_hover']};
                 color: {colors['title']};
+                border-color: {colors['border_focus']};
             }}
             QToolButton::menu-button {{
                 border-left: 1px solid {colors['border']};
                 width: 15px;
-                border-top-right-radius: 4px;
-                border-bottom-right-radius: 4px;
+                border-top-right-radius: 5px;
+                border-bottom-right-radius: 5px;
             }}
         """)
         styles_menu = QMenu(self._btn_preview_styles)
@@ -2999,27 +3149,33 @@ class CbmsmvDialog(QDialog):
         self._btn_preview_styles.clicked.connect(lambda: self._quick_auto_style_layers(reorder=False))
         hdr_row.addWidget(self._btn_preview_styles)
 
-        btn_close = QPushButton("Close")
-        btn_close.setCursor(Qt.PointingHandCursor)
-        btn_close.setFixedHeight(24)
-        btn_close.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {colors['surface_elevated']};
-                color: {colors['text_primary']};
-                border: 1px solid {colors['border']};
-                border-radius: 4px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{
-                background-color: {colors['surface_hover']};
-                color: {colors['title']};
-            }}
-        """)
-        btn_close.clicked.connect(lambda: self._toggle_feature_preview(force_visible=False))
-        hdr_row.addWidget(btn_close)
+        self._btn_preview_close = QToolButton()
+        self._btn_preview_close.setText("Close")
+        self._btn_preview_close.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self._btn_preview_close.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_close.setFixedHeight(28)
+        close_ic = QgsApplication.getThemeIcon("mIconClose.svg")
+        if close_ic.isNull():
+            close_ic = self.style().standardIcon(QStyle.SP_TitleBarCloseButton)
+        if not close_ic.isNull():
+            self._btn_preview_close.setIcon(close_ic)
+            self._btn_preview_close.setIconSize(QSize(14, 14))
+        self._btn_preview_close.setToolTip("Close Map View panel")
+        self._btn_preview_close.setStyleSheet(preview_tool_btn_qss)
+        self._btn_preview_close.clicked.connect(lambda: self._toggle_feature_preview(force_visible=False))
+        hdr_row.addWidget(self._btn_preview_close)
         layout.addLayout(hdr_row)
+
+        self._preview_header_buttons = [
+            self._btn_preview_move_point,
+            self._btn_preview_undo_move,
+            self._btn_preview_reset_zoom,
+            self._btn_preview_styles,
+            self._btn_preview_close,
+        ]
+        self._preview_header_compact_mode: Optional[bool] = None
+        panel.installEventFilter(self)
+        QTimer.singleShot(0, self._update_preview_header_responsive_mode)
 
         # Legend Row: Selected + Nearby
         legend_row = QHBoxLayout()
@@ -3097,7 +3253,10 @@ class CbmsmvDialog(QDialog):
                 self._preview_hover_timer.start()
 
             canvas.xyCoordinates.connect(_on_preview_xy_moved)
+            self._preview_pan_press_pos = None
             canvas.installEventFilter(self)
+            if canvas.viewport() is not None:
+                canvas.viewport().installEventFilter(self)
             self._preview_canvas = canvas
             layout.addWidget(canvas, stretch=1)
 
@@ -3186,6 +3345,12 @@ class CbmsmvDialog(QDialog):
                 if self._btn_preview_move_point.isChecked():
                     self._btn_preview_move_point.setChecked(False)
         if not new_vis:
+            if hasattr(self, "_preview_timer") and self._preview_timer:
+                self._preview_timer.stop()
+            if hasattr(self, "_preview_hover_timer") and self._preview_hover_timer:
+                self._preview_hover_timer.stop()
+            if self._preview_canvas is not None and is_valid_qobject(self._preview_canvas):
+                self._preview_canvas.stopRendering()
             self._hide_preview_snap_bubble()
             self._preview_has_focused_feature = False
         if new_vis:
@@ -3344,7 +3509,11 @@ class CbmsmvDialog(QDialog):
             dest_crs = QgsCoordinateReferenceSystem("EPSG:3857")
 
         if init_ext is None or init_ext.isEmpty():
-            main_lyr = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+            main_lyr = (
+                self._get_or_load_main_building_layer(show_warning=False)
+                if hasattr(self, "_get_or_load_main_building_layer")
+                else None
+            )
             if main_lyr and main_lyr.isValid() and not main_lyr.extent().isEmpty():
                 init_ext = QgsRectangle(main_lyr.extent())
                 if main_lyr not in live_layers:
@@ -3416,10 +3585,10 @@ class CbmsmvDialog(QDialog):
                 lyr = proj.mapLayer(chosen_id)
                 if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.isSpatial():
                     return lyr
-        if self._preview_last_target and self._preview_last_target[0] and self._preview_last_target[0].isValid():
+        if self._preview_last_target and is_valid_qobject(self._preview_last_target[0]) and self._preview_last_target[0].isValid():
             return self._preview_last_target[0]
         if hasattr(self, "_get_or_load_main_building_layer"):
-            return self._get_or_load_main_building_layer()
+            return self._get_or_load_main_building_layer(show_warning=False)
         return None
 
     def _schedule_feature_preview(self, source_layer: Optional[QgsVectorLayer], feat: Optional[QgsFeature]) -> None:
@@ -3618,7 +3787,7 @@ class CbmsmvDialog(QDialog):
                 canvas.setCursor(Qt.CrossCursor)
                 if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
                     self.lbl_footer_status.setText(
-                        "Move Point active — click on the Map View to relocate the selected point and update lon/lat."
+                        "Move Point active — Left-click to move selected point, Right-click another point to switch, Esc to exit."
                     )
         else:
             if self._preview_pan_tool is not None:
@@ -3628,13 +3797,16 @@ class CbmsmvDialog(QDialog):
                 self.lbl_footer_status.setText("Move Point deactivated — returned to Pan mode.")
 
     def _on_preview_move_point_clicked(self, map_pt: Any, button: Any) -> None:
-        """Move the currently focused feature to the clicked point in Map View and sync lon/lat columns."""
+        """Move the currently focused feature on Left-click, or switch target on Right-click."""
         if not is_valid_qobject(self):
-            return
-        if button != Qt.LeftButton:
             return
         btn_move = getattr(self, "_btn_preview_move_point", None)
         if btn_move is None or not is_valid_qobject(btn_move) or not btn_move.isChecked():
+            return
+        if button == Qt.RightButton:
+            self._pick_preview_feature_at(map_pt)
+            return
+        if button != Qt.LeftButton:
             return
         if not self._preview_last_target:
             if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
@@ -3694,6 +3866,38 @@ class CbmsmvDialog(QDialog):
                     val_to_set = num_val if ftype == QVariant.Double else str_val
                     lyr.changeAttributeValue(fid_int, idx, val_to_set)
 
+        # Snapshot current state for instant multi-step Undo Move
+        _coord_cols = (
+            "longitude", "sf_longitude", "longitud", "x_geometry",
+            "latitude", "sf_latitude", "latitud", "y_geometry",
+        )
+        cur_src_feat = source_layer.getFeature(feat.id())
+        if not cur_src_feat or not cur_src_feat.isValid():
+            cur_src_feat = feat
+        old_src_geom = QgsGeometry(cur_src_feat.geometry()) if (cur_src_feat.geometry() and not cur_src_feat.geometry().isEmpty()) else None
+        old_src_attrs: Dict[int, Any] = {}
+        src_flds = source_layer.fields()
+        for cname in _coord_cols:
+            c_idx = src_flds.lookupField(cname)
+            if c_idx != -1:
+                old_src_attrs[c_idx] = cur_src_feat.attribute(c_idx)
+
+        undo_entry: Dict[str, Any] = {
+            "source_layer": source_layer,
+            "fid": int(feat.id()),
+            "old_geom": old_src_geom,
+            "old_src_attrs": old_src_attrs,
+            "err_layer": None,
+            "err_fid": None,
+            "old_err_geom": None,
+            "old_err_attrs": {},
+            "table": None,
+            "row_i": -1,
+            "old_cell_texts": [],
+            "recenter_prev_entry": None,
+            "had_recenter_entry": False,
+        }
+
         prev_suppress = getattr(self, "_suppress_dirty_ui_refresh", False)
         self._suppress_dirty_ui_refresh = True
         try:
@@ -3712,18 +3916,38 @@ class CbmsmvDialog(QDialog):
             if row_ctx and len(row_ctx) == 3:
                 err_layer, tbl, row_i = row_ctx
                 if is_valid_qobject(tbl) and 0 <= row_i < tbl.rowCount():
+                    undo_entry["table"] = tbl
+                    undo_entry["row_i"] = row_i
                     if err_layer and err_layer.isValid():
                         chk_it = tbl.item(row_i, 0)
                         err_fid = chk_it.data(Qt.UserRole + 3) if chk_it is not None else None
                         if err_fid is not None:
                             try:
                                 err_fid_int = int(err_fid)
+                                cur_err_feat = err_layer.getFeature(err_fid_int)
+                                if cur_err_feat and cur_err_feat.isValid():
+                                    undo_entry["err_layer"] = err_layer
+                                    undo_entry["err_fid"] = err_fid_int
+                                    if err_layer.isSpatial() and cur_err_feat.geometry() and not cur_err_feat.geometry().isEmpty():
+                                        undo_entry["old_err_geom"] = QgsGeometry(cur_err_feat.geometry())
+                                    eflds = err_layer.fields()
+                                    for cname in _coord_cols:
+                                        e_idx = eflds.lookupField(cname)
+                                        if e_idx != -1:
+                                            undo_entry["old_err_attrs"][e_idx] = cur_err_feat.attribute(e_idx)
                                 if not err_layer.isEditable():
                                     err_layer.startEditing()
                                 err_layer.beginEditCommand("Move Point")
                                 try:
                                     if err_layer.isSpatial():
-                                        err_layer.changeGeometry(err_fid_int, new_geom)
+                                        err_geom = QgsGeometry(new_geom)
+                                        err_crs = err_layer.crs()
+                                        if err_crs and err_crs.isValid() and src_crs != err_crs:
+                                            try:
+                                                err_geom.transform(QgsCoordinateTransform(src_crs, err_crs, xform_ctx))
+                                            except Exception:
+                                                pass
+                                        err_layer.changeGeometry(err_fid_int, err_geom)
                                     _set_coord_attrs(err_layer, err_fid_int)
                                 finally:
                                     err_layer.endEditCommand()
@@ -3731,6 +3955,9 @@ class CbmsmvDialog(QDialog):
                                 pass
 
                     prev_pop = bool(tbl.property("is_populating"))
+                    was_tbl_sort = tbl.isSortingEnabled() if hasattr(tbl, "isSortingEnabled") else False
+                    if was_tbl_sort:
+                        tbl.setSortingEnabled(False)
                     tbl.setProperty("is_populating", True)
                     try:
                         for c_idx in range(1, tbl.columnCount()):
@@ -3740,23 +3967,36 @@ class CbmsmvDialog(QDialog):
                             if cell is None:
                                 continue
                             if c_low in ("sf_longitude", "longitude", "longitud", "x_geometry"):
+                                undo_entry["old_cell_texts"].append((c_idx, cell.text()))
                                 cell.setText(new_lon_str)
                                 self._style_table_cell(cell, "modified")
                             elif c_low in ("sf_latitude", "latitude", "latitud", "y_geometry"):
+                                undo_entry["old_cell_texts"].append((c_idx, cell.text()))
                                 cell.setText(new_lat_str)
                                 self._style_table_cell(cell, "modified")
+
+                        if tbl is getattr(self, "_recenter_table", None):
+                            if not hasattr(self, "_recenter_moved_coords"):
+                                self._recenter_moved_coords = {}
+                            fid_k = int(feat.id())
+                            if fid_k in self._recenter_moved_coords:
+                                undo_entry["had_recenter_entry"] = True
+                                undo_entry["recenter_prev_entry"] = self._recenter_moved_coords[fid_k]
+                            self._mark_recenter_row_state(row_i, "Moved")
+                            u_item = tbl.item(row_i, 2)
+                            u_str = u_item.text().strip() if u_item is not None else ""
+                            self._recenter_moved_coords[fid_k] = (u_str, new_lon_str, new_lat_str)
                     finally:
                         tbl.setProperty("is_populating", prev_pop)
-
-                    if tbl is getattr(self, "_recenter_table", None):
-                        self._mark_recenter_row_state(row_i, "Moved")
-                        u_item = tbl.item(row_i, 2)
-                        u_str = u_item.text().strip() if u_item is not None else ""
-                        if not hasattr(self, "_recenter_moved_coords"):
-                            self._recenter_moved_coords = {}
-                        self._recenter_moved_coords[int(feat.id())] = (u_str, new_lon_str, new_lat_str)
+                        if was_tbl_sort:
+                            tbl.setSortingEnabled(True)
         finally:
             self._suppress_dirty_ui_refresh = prev_suppress
+
+        if not hasattr(self, "_move_point_undo_stack"):
+            self._move_point_undo_stack = []
+        self._move_point_undo_stack.append(undo_entry)
+        self._sync_preview_undo_btn()
 
         # 3. Refresh ONLY the embedded Map View (preserving current extent so view doesn't jump)
         updated_feat = source_layer.getFeature(feat.id())
@@ -3772,13 +4012,185 @@ class CbmsmvDialog(QDialog):
 
         if hasattr(self, "_lbl_preview_footer") and is_valid_qobject(self._lbl_preview_footer):
             self._lbl_preview_footer.setText(
-                f"FID #{feat.id()} • ({new_lon_str}, {new_lat_str}) • Moved (Press Ctrl+S to save)"
+                f"FID #{feat.id()} • ({new_lon_str}, {new_lat_str}) • Moved (Ctrl+Z to undo, Ctrl+S to save)"
             )
         if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
             self.lbl_footer_status.setText(
-                f"Moved FID #{feat.id()} to ({new_lon_str}, {new_lat_str}) and updated lon/lat (Press Ctrl+S to save)"
+                f"Moved FID #{feat.id()} to ({new_lon_str}, {new_lat_str}) (Ctrl+Z to undo, Ctrl+S to save)"
             )
         self._mark_unsaved_table_edit()
+
+    def _sync_preview_undo_btn(self) -> None:
+        """Update the Map View Undo button label and enabled state."""
+        btn = getattr(self, "_btn_preview_undo_move", None)
+        if btn is None or not is_valid_qobject(btn):
+            return
+        cnt = len(getattr(self, "_move_point_undo_stack", []) or [])
+        btn.setEnabled(cnt > 0)
+        btn.setText(f"Undo ({cnt})" if cnt > 0 else "Undo")
+
+    def _clear_move_point_undo_stack(self) -> None:
+        """Clear the Move Point undo history (called after Save or Discard)."""
+        if hasattr(self, "_move_point_undo_stack") and isinstance(self._move_point_undo_stack, list):
+            self._move_point_undo_stack.clear()
+        self._sync_preview_undo_btn()
+
+    def _is_ui_active(self) -> bool:
+        """Return True when either the standalone dialog or the docked container is active/visible."""
+        if self.isActiveWindow():
+            return True
+        if getattr(self, "_is_docked", False):
+            dock = getattr(self, "_dock_widget", None)
+            if dock is not None and is_valid_qobject(dock) and dock.isVisible():
+                return True
+        return False
+
+    def _on_shortcut_undo_move(self) -> None:
+        """Handle Ctrl+Z to undo the last point move (skipped if typing in an input widget)."""
+        if not is_valid_qobject(self) or not self._is_ui_active():
+            return
+        focus_w = QApplication.focusWidget()
+        if isinstance(focus_w, (QLineEdit, QTextEdit)):
+            return
+        if getattr(self, "_move_point_undo_stack", None):
+            self._on_preview_undo_move()
+
+    def _on_preview_undo_move(self) -> None:
+        """Undo the most recent Move Point action (restores geometry, lon/lat attributes, and table cells)."""
+        if not is_valid_qobject(self):
+            return
+        stack = getattr(self, "_move_point_undo_stack", None)
+        if not stack:
+            self._sync_preview_undo_btn()
+            return
+
+        entry = stack.pop()
+        self._sync_preview_undo_btn()
+
+        source_layer = entry.get("source_layer")
+        fid_int = entry.get("fid")
+        old_geom = entry.get("old_geom")
+        old_src_attrs = entry.get("old_src_attrs") or {}
+
+        if not is_valid_qobject(source_layer) or not source_layer.isValid() or fid_int is None:
+            return
+
+        prev_suppress = getattr(self, "_suppress_dirty_ui_refresh", False)
+        self._suppress_dirty_ui_refresh = True
+        try:
+            # 1. Restore primary Building Points layer geometry & lon/lat attributes
+            if not source_layer.isEditable():
+                source_layer.startEditing()
+            source_layer.beginEditCommand("Undo Move Point")
+            try:
+                if old_geom is not None and not old_geom.isEmpty():
+                    source_layer.changeGeometry(fid_int, old_geom)
+                for c_idx, old_val in old_src_attrs.items():
+                    source_layer.changeAttributeValue(fid_int, c_idx, old_val)
+            finally:
+                source_layer.endEditCommand()
+
+            # 2. Restore validation error_layer if applicable
+            err_layer = entry.get("err_layer")
+            err_fid = entry.get("err_fid")
+            old_err_geom = entry.get("old_err_geom")
+            old_err_attrs = entry.get("old_err_attrs") or {}
+            if is_valid_qobject(err_layer) and err_layer.isValid() and err_fid is not None:
+                try:
+                    if not err_layer.isEditable():
+                        err_layer.startEditing()
+                    err_layer.beginEditCommand("Undo Move Point")
+                    try:
+                        if err_layer.isSpatial() and old_err_geom is not None and not old_err_geom.isEmpty():
+                            err_layer.changeGeometry(err_fid, old_err_geom)
+                        for e_idx, old_val in old_err_attrs.items():
+                            err_layer.changeAttributeValue(err_fid, e_idx, old_val)
+                    finally:
+                        err_layer.endEditCommand()
+                except Exception:
+                    pass
+
+            # 3. Restore table cells by matching FID (safe even if table was sorted after Move)
+            tbl = entry.get("table")
+            row_i = entry.get("row_i", -1)
+            old_cell_texts = entry.get("old_cell_texts") or []
+            if tbl is not None and is_valid_qobject(tbl):
+                is_recenter_tbl = tbl is getattr(self, "_recenter_table", None)
+                resolved_row = -1
+                fid_role = (Qt.UserRole + 1) if is_recenter_tbl else Qt.UserRole
+                if 0 <= row_i < tbl.rowCount():
+                    _it = tbl.item(row_i, 0)
+                    if _it is not None:
+                        try:
+                            if int(_it.data(fid_role)) == int(fid_int):
+                                resolved_row = row_i
+                        except (ValueError, TypeError):
+                            pass
+                if resolved_row == -1:
+                    for _r in range(tbl.rowCount()):
+                        _it = tbl.item(_r, 0)
+                        if _it is not None:
+                            try:
+                                if int(_it.data(fid_role)) == int(fid_int):
+                                    resolved_row = _r
+                                    break
+                            except (ValueError, TypeError):
+                                pass
+                if 0 <= resolved_row < tbl.rowCount():
+                    prev_pop = bool(tbl.property("is_populating"))
+                    was_u_sort = tbl.isSortingEnabled() if hasattr(tbl, "isSortingEnabled") else False
+                    if was_u_sort:
+                        tbl.setSortingEnabled(False)
+                    tbl.setProperty("is_populating", True)
+                    try:
+                        for c_idx, old_txt in old_cell_texts:
+                            cell = tbl.item(resolved_row, c_idx)
+                            if cell is not None:
+                                cell.setText(old_txt)
+                        if is_recenter_tbl and hasattr(self, "_recenter_moved_coords"):
+                            if entry.get("had_recenter_entry"):
+                                self._recenter_moved_coords[fid_int] = entry.get("recenter_prev_entry")
+                            else:
+                                self._recenter_moved_coords.pop(fid_int, None)
+                                self._mark_recenter_row_state(resolved_row, "Pending")
+                    finally:
+                        tbl.setProperty("is_populating", prev_pop)
+                        if was_u_sort:
+                            tbl.setSortingEnabled(True)
+        finally:
+            self._suppress_dirty_ui_refresh = prev_suppress
+
+        # 4. Update Map View rubber bands & refresh canvas in-place (preserves extent)
+        canvas = getattr(self, "_preview_canvas", None)
+        restored_feat = source_layer.getFeature(fid_int)
+        if restored_feat and restored_feat.isValid():
+            self._preview_last_target = (source_layer, restored_feat)
+            if canvas is not None and is_valid_qobject(canvas) and old_geom is not None and not old_geom.isEmpty():
+                proj = self.project if self.project else QgsProject.instance()
+                tctx = proj.transformContext() if proj else QgsProject.instance().transformContext()
+                dest_crs = canvas.mapSettings().destinationCrs()
+                src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+                g_disp = QgsGeometry(old_geom)
+                if dest_crs and dest_crs.isValid() and src_crs != dest_crs:
+                    try:
+                        g_disp.transform(QgsCoordinateTransform(src_crs, dest_crs, tctx))
+                    except Exception:
+                        pass
+                pt_disp = g_disp.centroid().asPoint() if g_disp.type() != QgsWkbTypes.PointGeometry else g_disp.asPoint()
+                if self._preview_rb_selected is not None and is_valid_qobject(self._preview_rb_selected):
+                    self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
+                    self._preview_rb_selected.addPoint(pt_disp)
+                if self._preview_rb_ring is not None and is_valid_qobject(self._preview_rb_ring):
+                    self._preview_rb_ring.reset(QgsWkbTypes.PointGeometry)
+                    self._preview_rb_ring.addPoint(pt_disp)
+        if canvas is not None and is_valid_qobject(canvas):
+            canvas.refresh()
+
+        if hasattr(self, "_lbl_preview_footer") and is_valid_qobject(self._lbl_preview_footer):
+            self._lbl_preview_footer.setText(f"Undid move for FID #{fid_int}")
+        if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+            self.lbl_footer_status.setText(f"Undid last move for FID #{fid_int}.")
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
 
     def _zoom_main_canvas_to_feature(self, source_layer: QgsVectorLayer, feat: QgsFeature) -> None:
         """Zoom the main QGIS map canvas to the exact same ~45m buffered extent used by Map View."""
@@ -3810,10 +4222,240 @@ class CbmsmvDialog(QDialog):
         canvas.setExtent(zoom_rect)
         canvas.refresh()
 
+    def _get_active_table_context(self) -> Tuple[Optional[QgsVectorLayer], Optional[QTableWidget], str]:
+        """Return (error_layer, active_table, page_kind) for the currently visible workspace page."""
+        idx = self.main_stack.currentIndex() if hasattr(self, "main_stack") else 0
+        if idx == 3:
+            tbl = getattr(self, "_recenter_table", None)
+            return (None, tbl if is_valid_qobject(tbl) else None, "recenter")
+        if idx == 2:
+            tbl = getattr(self, "_deleted_table", None)
+            return (None, tbl if is_valid_qobject(tbl) else None, "deleted")
+        if idx == 0 and hasattr(self, "results_tab_widget"):
+            cur_widget = self.results_tab_widget.currentWidget()
+            if cur_widget is not None:
+                active_page = cur_widget
+                stacked = cur_widget.findChild(QStackedWidget, "stackedCategoryTables")
+                if stacked is not None and stacked.currentWidget() is not None:
+                    active_page = stacked.currentWidget()
+                val_id = active_page.property("val_id") or cur_widget.property("val_id")
+                tbl = active_page.findChild(QTableWidget)
+                err_layer = None
+                if val_id and hasattr(self, "_result_layers") and isinstance(self._result_layers, dict):
+                    info = self._result_layers.get(val_id)
+                    if isinstance(info, dict):
+                        err_layer = info.get("layer")
+                return (err_layer, tbl if is_valid_qobject(tbl) else None, "results")
+        return (None, None, "")
+
+    def _pick_preview_feature_at(self, map_pt: Any) -> bool:
+        """
+        Instantly pick the nearest Building Point within 14 px of *map_pt* on the Map View:
+        - Updates highlight rubber bands in-place (zero canvas redraw / zero zoom jump).
+        - Selects and scrolls to the matching row in the active table (Results / Deleted / Recenter).
+        Returns True if a point was found and selected.
+        """
+        if not is_valid_qobject(self) or map_pt is None:
+            return False
+        canvas = getattr(self, "_preview_canvas", None)
+        if canvas is None or not is_valid_qobject(canvas):
+            return False
+
+        source_layer = (
+            self._get_or_load_main_building_layer(show_warning=False)
+            if hasattr(self, "_get_or_load_main_building_layer")
+            else None
+        )
+        if not source_layer or not source_layer.isValid() or not source_layer.isSpatial():
+            if self._preview_last_target and self._preview_last_target[0] and self._preview_last_target[0].isValid():
+                source_layer = self._preview_last_target[0]
+            else:
+                return False
+
+        proj = self.project if self.project else QgsProject.instance()
+        tctx = proj.transformContext() if proj else QgsProject.instance().transformContext()
+        dest_crs = canvas.mapSettings().destinationCrs()
+        src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+        tol_dest = max(canvas.mapUnitsPerPixel() * 14.0, 1e-9)
+
+        rect_dest = QgsRectangle(
+            map_pt.x() - tol_dest,
+            map_pt.y() - tol_dest,
+            map_pt.x() + tol_dest,
+            map_pt.y() + tol_dest,
+        )
+        search_rect = rect_dest
+        xform_to_dest = None
+        if dest_crs and dest_crs.isValid() and src_crs != dest_crs:
+            try:
+                xform_to_src = QgsCoordinateTransform(dest_crs, src_crs, tctx)
+                search_rect = xform_to_src.transformBoundingBox(rect_dest)
+                xform_to_dest = QgsCoordinateTransform(src_crs, dest_crs, tctx)
+            except Exception:
+                return False
+
+        best_feat = None
+        best_pt_dest = None
+        best_dist_sq = tol_dest * tol_dest
+        try:
+            req = QgsFeatureRequest().setFilterRect(search_rect)
+            for cand in source_layer.getFeatures(req):
+                cg = cand.geometry()
+                if not cg or cg.isEmpty():
+                    continue
+                cg_dest = QgsGeometry(cg)
+                if xform_to_dest is not None:
+                    cg_dest.transform(xform_to_dest)
+                cpt = cg_dest.centroid().asPoint() if cg_dest.type() != QgsWkbTypes.PointGeometry else cg_dest.asPoint()
+                d_sq = (cpt.x() - map_pt.x()) ** 2 + (cpt.y() - map_pt.y()) ** 2
+                if d_sq <= best_dist_sq:
+                    best_dist_sq = d_sq
+                    best_feat = QgsFeature(cand)
+                    best_pt_dest = cpt
+        except Exception:
+            return False
+
+        if best_feat is None or best_pt_dest is None:
+            return False
+
+        fid_int = int(best_feat.id())
+        uuid_str = ""
+        try:
+            f_map = {f.name().lower(): f.name() for f in source_layer.fields()}
+            for key in ("map_uuid", "sf_map_uuid", "uuid"):
+                if key in f_map:
+                    v = best_feat[f_map[key]]
+                    if v is not None and v != NULL and str(v).strip():
+                        uuid_str = str(v).strip()
+                        break
+        except Exception:
+            pass
+
+        # 1. Update Map View target & rubber bands in-place (instant, no canvas re-render)
+        self._preview_last_target = (source_layer, best_feat)
+        self._preview_has_focused_feature = True
+        if self._preview_rb_selected is not None and is_valid_qobject(self._preview_rb_selected):
+            self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
+            self._preview_rb_selected.addPoint(best_pt_dest)
+        if self._preview_rb_ring is not None and is_valid_qobject(self._preview_rb_ring):
+            self._preview_rb_ring.reset(QgsWkbTypes.PointGeometry)
+            self._preview_rb_ring.addPoint(best_pt_dest)
+
+        # 2. Match & select the corresponding row in the active table (fast in-memory scan)
+        err_layer, active_table, page_kind = self._get_active_table_context()
+        matched_row = -1
+        if active_table is not None and is_valid_qobject(active_table):
+            for r in range(active_table.rowCount()):
+                item0 = active_table.item(r, 0)
+                if item0 is None:
+                    continue
+                if page_kind == "recenter":
+                    r_fid = item0.data(Qt.UserRole + 1)
+                    if r_fid is not None:
+                        try:
+                            if int(r_fid) == fid_int:
+                                matched_row = r
+                                break
+                        except (ValueError, TypeError):
+                            pass
+                    if uuid_str:
+                        u_it = active_table.item(r, 2)
+                        if u_it is not None and u_it.text().strip() == uuid_str:
+                            matched_row = r
+                            break
+                else:
+                    r_fid = item0.data(Qt.UserRole)
+                    if r_fid is not None:
+                        try:
+                            if int(r_fid) == fid_int:
+                                matched_row = r
+                                break
+                        except (ValueError, TypeError):
+                            pass
+                    if uuid_str:
+                        r_uuid = item0.data(Qt.UserRole + 1)
+                        if r_uuid is not None and str(r_uuid).strip() == uuid_str:
+                            matched_row = r
+                            break
+
+            if matched_row != -1:
+                if active_table.isRowHidden(matched_row):
+                    active_table.setRowHidden(matched_row, False)
+                prev_block = active_table.blockSignals(True)
+                try:
+                    active_table.selectRow(matched_row)
+                    it_scroll = active_table.item(matched_row, 0)
+                    if it_scroll is not None:
+                        active_table.scrollToItem(it_scroll, QAbstractItemView.EnsureVisible)
+                finally:
+                    active_table.blockSignals(prev_block)
+                self._preview_last_row_ctx = (err_layer, active_table, matched_row)
+                if page_kind == "recenter":
+                    self._recenter_current_fid = fid_int
+            else:
+                self._preview_last_row_ctx = None
+        else:
+            self._preview_last_row_ctx = None
+
+        # 3. Update status labels
+        in_list_note = (
+            f"row #{matched_row + 1} selected"
+            if matched_row != -1
+            else "not in current list"
+        )
+        btn_move = getattr(self, "_btn_preview_move_point", None)
+        move_active = bool(btn_move is not None and is_valid_qobject(btn_move) and btn_move.isChecked())
+        hint = "Left-click to move, Right-click another point to switch" if move_active else "Press Ctrl+M or click Move Point to relocate"
+        if hasattr(self, "_lbl_preview_footer") and is_valid_qobject(self._lbl_preview_footer):
+            self._lbl_preview_footer.setText(f"Selected FID #{fid_int} ({in_list_note})")
+        if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+            self.lbl_footer_status.setText(f"Selected FID #{fid_int} ({in_list_note}) — {hint}")
+        return True
+
+    def keyPressEvent(self, event):
+        """Allow Esc to exit Move Point mode cleanly without closing the dialog."""
+        if event is not None and event.key() == Qt.Key_Escape:
+            btn_move = getattr(self, "_btn_preview_move_point", None)
+            if btn_move is not None and is_valid_qobject(btn_move) and btn_move.isChecked():
+                btn_move.setChecked(False)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def eventFilter(self, obj, event):
-        """Hide the Map View snap bubble immediately when the cursor leaves the Map View canvas."""
-        if obj is getattr(self, "_preview_canvas", None) and event.type() in (QEvent.Leave, QEvent.Hide):
+        """Handle Dock Mode Esc, Map View hover bubble cleanup, panel resize responsiveness, and left-click picking."""
+        if obj is getattr(self, "_central_container", None) and event.type() == QEvent.KeyPress:
+            if event.key() == Qt.Key_Escape:
+                btn_move = getattr(self, "_btn_preview_move_point", None)
+                if btn_move is not None and is_valid_qobject(btn_move) and btn_move.isChecked():
+                    btn_move.setChecked(False)
+                    event.accept()
+                    return True
+        panel = getattr(self, "_preview_panel", None)
+        if obj is panel and event.type() in (QEvent.Resize, QEvent.Show):
+            self._schedule_responsive_toolbar_sync()
+        canvas = getattr(self, "_preview_canvas", None)
+        viewport = canvas.viewport() if (canvas is not None and is_valid_qobject(canvas)) else None
+        if obj is canvas and event.type() in (QEvent.Leave, QEvent.Hide):
             self._hide_preview_snap_bubble()
+        elif obj is viewport and canvas is not None:
+            btn_move = getattr(self, "_btn_preview_move_point", None)
+            move_active = bool(btn_move is not None and is_valid_qobject(btn_move) and btn_move.isChecked())
+            if not move_active:
+                etype = event.type()
+                if etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                    self._preview_pan_press_pos = event.pos()
+                elif etype == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                    press_pos = getattr(self, "_preview_pan_press_pos", None)
+                    self._preview_pan_press_pos = None
+                    if press_pos is not None and (event.pos() - press_pos).manhattanLength() <= 5:
+                        try:
+                            map_pt = canvas.getCoordinateTransform().toMapCoordinates(
+                                event.pos().x(), event.pos().y()
+                            )
+                            self._pick_preview_feature_at(map_pt)
+                        except Exception:
+                            pass
         return super().eventFilter(obj, event)
 
     def _hide_preview_snap_bubble(self) -> None:
@@ -3868,13 +4510,13 @@ class CbmsmvDialog(QDialog):
                 self._hide_preview_snap_bubble()
                 return
 
-        # Find nearest point within 12 px (or polygon containing cursor)
-        best_feat = None
+        # Find nearest point within 12 px (geometry-only pass first to avoid deserializing 30-50+ attributes per tick)
+        best_fid = None
         best_geom_dest = None
         best_dist_sq = tol_dest * tol_dest
         cursor_geom_dest = QgsGeometry.fromPointXY(map_pt)
         try:
-            req = QgsFeatureRequest().setFilterRect(search_rect)
+            req = QgsFeatureRequest().setFilterRect(search_rect).setSubsetOfAttributes([])
             for cand in source_layer.getFeatures(req):
                 cg = cand.geometry()
                 if not cg or cg.isEmpty():
@@ -3884,7 +4526,7 @@ class CbmsmvDialog(QDialog):
                     cg_dest.transform(xform_to_dest)
                 if is_poly_layer:
                     if cg_dest.contains(cursor_geom_dest) or cg_dest.intersects(cursor_geom_dest):
-                        best_feat = cand
+                        best_fid = cand.id()
                         best_geom_dest = cursor_geom_dest
                         break
                 else:
@@ -3892,25 +4534,29 @@ class CbmsmvDialog(QDialog):
                     d_sq = (cpt.x() - map_pt.x()) ** 2 + (cpt.y() - map_pt.y()) ** 2
                     if d_sq <= best_dist_sq:
                         best_dist_sq = d_sq
-                        best_feat = cand
+                        best_fid = cand.id()
                         best_geom_dest = cg_dest
         except Exception:
             self._hide_preview_snap_bubble()
             return
 
-        if best_feat is None or best_geom_dest is None:
+        if best_fid is None or best_geom_dest is None:
             self._hide_preview_snap_bubble()
             return
 
-        # Lock 12px snap ring onto exact point geometry (for point/line layers)
-        if self._preview_rb_snap is not None and is_valid_qobject(self._preview_rb_snap):
-            self._preview_rb_snap.reset(QgsWkbTypes.PointGeometry)
-            if not is_poly_layer:
-                self._preview_rb_snap.setToGeometry(best_geom_dest, None)
+        # Only redraw snap ring and fetch full attributes when snapped feature actually changes
+        snap_key = (source_layer.id(), best_fid)
+        if snap_key != self._preview_last_snap_key:
+            if self._preview_rb_snap is not None and is_valid_qobject(self._preview_rb_snap):
+                self._preview_rb_snap.reset(QgsWkbTypes.PointGeometry)
+                if not is_poly_layer:
+                    self._preview_rb_snap.setToGeometry(best_geom_dest, None)
 
-        # Build floating bubble HTML only when snapped feature changes (zero lag while hovering same feature)
-        snap_key = (source_layer.id(), best_feat.id())
         if snap_key != self._preview_last_snap_key and self._preview_bubble_lbl is not None:
+            best_feat = source_layer.getFeature(best_fid)
+            if not best_feat or not best_feat.isValid():
+                self._hide_preview_snap_bubble()
+                return
             self._preview_last_snap_key = snap_key
             colors = self._get_theme_colors()
             f_map = {f.name().lower(): f.name() for f in source_layer.fields()}
@@ -4016,14 +4662,29 @@ class CbmsmvDialog(QDialog):
             if hasattr(self, "_preview_hover_timer") and self._preview_hover_timer:
                 self._preview_hover_timer.stop()
             self._hide_preview_snap_bubble()
+            canvas = getattr(self, "_preview_canvas", None)
+            scene = canvas.scene() if (canvas is not None and is_valid_qobject(canvas)) else None
             for rb_name in ("_preview_rb_selected", "_preview_rb_ring", "_preview_rb_nearby", "_preview_rb_snap"):
                 rb = getattr(self, rb_name, None)
                 if rb is not None and is_valid_qobject(rb):
                     rb.reset(QgsWkbTypes.PointGeometry)
-            if hasattr(self, "_preview_canvas") and self._preview_canvas and is_valid_qobject(self._preview_canvas):
-                self._preview_canvas.stopRendering()
-                self._preview_canvas.setRenderFlag(False)
-                self._preview_canvas.setLayers([])
+                    if scene is not None:
+                        try:
+                            scene.removeItem(rb)
+                        except Exception:
+                            pass
+                setattr(self, rb_name, None)
+            if canvas is not None and is_valid_qobject(canvas):
+                for tool_name in ("_preview_move_tool", "_preview_pan_tool"):
+                    tool = getattr(self, tool_name, None)
+                    if tool is not None:
+                        try:
+                            canvas.unsetMapTool(tool)
+                        except Exception:
+                            pass
+                canvas.stopRendering()
+                canvas.setRenderFlag(False)
+                canvas.setLayers([])
             self._preview_last_target = None
         except Exception:
             pass
@@ -5765,7 +6426,15 @@ class CbmsmvDialog(QDialog):
         if not is_valid_qobject(table):
             return
 
-        self._start_process_progress("Marking selected features as deleted...", maximum=100, initial=20)
+        _del_total = sum(
+            1 for _r in range(table.rowCount())
+            if table.item(_r, 0) is not None and table.item(_r, 0).checkState() == Qt.Checked
+        )
+        self._start_process_progress(
+            "Marking selected features as deleted...",
+            initial=0,
+            total_items=max(_del_total, 1),
+        )
         try:
             from .cbms_mv_fix import cbms_mv_fix
             cbms_mv_fix.delete_selected_features(
@@ -5943,7 +6612,7 @@ class CbmsmvDialog(QDialog):
         if combo_actions:
             combo_actions.setItemText(0, "Actions")
         elif btn_actions:
-            btn_actions.setText("Actions")
+            btn_actions.setText("Actions ▾")
         if btn_update_selected:
             btn_update_selected.setText("Apply Fix Action")
             btn_update_selected.setEnabled(False)
@@ -6043,7 +6712,16 @@ class CbmsmvDialog(QDialog):
         if not is_valid_qobject(table):
             return
 
-        self._start_process_progress("Checking and removing duplicates...", maximum=100, initial=20)
+        _dup_checked = sum(
+            1 for _r in range(table.rowCount())
+            if table.item(_r, 0) is not None and table.item(_r, 0).checkState() == Qt.Checked
+        )
+        _dup_total = table.rowCount() if (process_all or _dup_checked == 0) else _dup_checked
+        self._start_process_progress(
+            "Checking and removing duplicates...",
+            initial=0,
+            total_items=max(_dup_total, 1),
+        )
         try:
             from .cbms_mv_fix.deduplicate_features_fix import deduplicate_features
             deduplicate_features(
@@ -6122,14 +6800,14 @@ class CbmsmvDialog(QDialog):
                     target_keys.add(uuid_only_key)
                     target_keys.add(uuid_only_key.lower())
 
-            target_rows.append(r)
-            if _has_id(e_id):
-                target_err_fids.append(e_id)
-
             dedup_key = ukey if ukey else f"row_{r}"
             if dedup_key in seen_keys:
                 return
             seen_keys.add(dedup_key)
+
+            target_rows.append(r)
+            if _has_id(e_id):
+                target_err_fids.append(e_id)
 
             if spatial_fid is not None:
                 target_fids.append(spatial_fid)
@@ -6140,6 +6818,8 @@ class CbmsmvDialog(QDialog):
             target_uuids.append(best_uuid)
 
         for r in range(table.rowCount()):
+            if table.isRowHidden(r):
+                continue
             item0 = table.item(r, 0)
             if item0 and item0.checkState() == Qt.Checked:
                 _collect_row_target(r, item0)
@@ -6149,6 +6829,8 @@ class CbmsmvDialog(QDialog):
             if hasattr(table, "selectionModel") and table.selectionModel():
                 sel_rows = sorted(set(idx.row() for idx in table.selectionModel().selectedRows()))
                 for r in sel_rows:
+                    if table.isRowHidden(r):
+                        continue
                     item0 = table.item(r, 0)
                     if item0:
                         _collect_row_target(r, item0)
@@ -6218,6 +6900,15 @@ class CbmsmvDialog(QDialog):
             initial=0,
             total_items=_fix_total if _fix_total > 0 else None,
         )
+        prev_suppress_handler = getattr(self, "_suppress_dirty_ui_refresh", False)
+        self._suppress_dirty_ui_refresh = True
+        _blocked_layers: List[Tuple[Any, bool]] = []
+        for _bl in (active_target_layer, layer):
+            if _bl and _bl.isValid() and all(_bl is not x[0] for x in _blocked_layers):
+                try:
+                    _blocked_layers.append((_bl, _bl.blockSignals(True)))
+                except Exception:
+                    pass
         try:
             feedback = QgsProcessingFeedback()
             try:
@@ -6266,9 +6957,19 @@ class CbmsmvDialog(QDialog):
                 f"Something went wrong while applying the fix for '{val_id}':\n{exc}",
             )
             return
+        finally:
+            for _bl, _prev_b in _blocked_layers:
+                try:
+                    if _bl and _bl.isValid():
+                        _bl.blockSignals(_prev_b)
+                except Exception:
+                    pass
+            self._suppress_dirty_ui_refresh = prev_suppress_handler
 
         if not res.get("success"):
             self._finish_process_progress()
+            if res.get("cancelled"):
+                return
             QMessageBox.warning(
                 self,
                 res.get("title", "Fix Not Applied"),
@@ -6306,9 +7007,22 @@ class CbmsmvDialog(QDialog):
         try:
             if not layer.isEditable():
                 layer.startEditing()
+            _sync_layer_blocked = layer.blockSignals(True) if (layer and layer.isValid()) else False
+            _sync_edit_cmd = False
+            if layer and layer.isValid() and layer.isEditable():
+                try:
+                    layer.beginEditCommand(f"Sync Fix Table ({val_id})")
+                    _sync_edit_cmd = True
+                except Exception:
+                    pass
 
             layer_field_idx_map: Dict[str, int] = (
                 {f.name(): idx for idx, f in enumerate(layer.fields())}
+                if (layer and hasattr(layer, "fields"))
+                else {}
+            )
+            layer_field_type_map: Dict[str, Any] = (
+                {f.name(): f.type() for f in layer.fields()}
                 if (layer and hasattr(layer, "fields"))
                 else {}
             )
@@ -6402,10 +7116,30 @@ class CbmsmvDialog(QDialog):
                                 c_item.setText(new_text)
                                 # Highlight fixed cell in green
                                 self._style_table_cell(c_item, "fixed")
-                                # Also update result layer
+                                # Also update result layer (coerce FID to int and match field type)
                                 f_idx = layer_field_idx_map.get(fname, -1)
-                                if f_idx != -1:
-                                    layer.changeAttributeValue(target_layer_fid, f_idx, new_text)
+                                if f_idx != -1 and target_layer_fid is not None:
+                                    try:
+                                        _tfid_int = int(str(target_layer_fid).strip())
+                                        _raw_v = col_updates[fname]
+                                        _ft = layer_field_type_map.get(fname)
+                                        if _ft == QVariant.Double:
+                                            try:
+                                                _typed_v = float(str(_raw_v).strip())
+                                            except (ValueError, TypeError):
+                                                _typed_v = new_text
+                                        elif _ft in (QVariant.Int, QVariant.LongLong):
+                                            try:
+                                                _typed_v = int(float(str(_raw_v).strip()))
+                                            except (ValueError, TypeError):
+                                                _typed_v = new_text
+                                        elif _ft == QVariant.Bool:
+                                            _typed_v = str(_raw_v).strip().lower() in ("true", "1", "yes")
+                                        else:
+                                            _typed_v = new_text
+                                        layer.changeAttributeValue(_tfid_int, f_idx, _typed_v)
+                                    except (ValueError, TypeError):
+                                        pass
                                 # If fname is df_* or uuid/mapid, buffer into pending JSON edits
                                 fname_l = fname.lower()
                                 is_fix_uuid = fname_l in ("map_uuid", "mapid", "sf_map_uuid", "df_map_uuid", "df_mapid", "uuid")
@@ -6507,6 +7241,16 @@ class CbmsmvDialog(QDialog):
                                 btn.setEnabled(False)
                                 self._style_row_fix_button(btn, enabled=False, fixed=True)
         finally:
+            if locals().get("_sync_edit_cmd") and layer and layer.isValid():
+                try:
+                    layer.endEditCommand()
+                except Exception:
+                    pass
+            if layer and layer.isValid() and "_sync_layer_blocked" in locals():
+                try:
+                    layer.blockSignals(_sync_layer_blocked)
+                except Exception:
+                    pass
             self._suppress_dirty_ui_refresh = False
             if was_sorting_enabled and hasattr(table, "setSortingEnabled"):
                 table.setSortingEnabled(True)
@@ -6790,8 +7534,8 @@ class CbmsmvDialog(QDialog):
     # Process: Data Persistence, Save & Discard Confirmation
     # -----------------------------------------------------------------------
     def _on_shortcut_save(self):
-        """Handle Ctrl+S shortcut, strictly scoped to this dialog window and its child controls."""
-        if not self.isActiveWindow():
+        """Handle Ctrl+S shortcut in both Window Mode and Dock Mode."""
+        if not self._is_ui_active():
             return
         self._prompt_save_confirmation()
 
@@ -7209,7 +7953,7 @@ class CbmsmvDialog(QDialog):
         geojson_saved = False
         geojson_err = None
 
-        self._start_process_progress("Saving changes to disk...", maximum=100, initial=15)
+        self._start_process_progress("Saving changes to disk...", initial=0, total_items=3)
 
         # 1. Commit GeoJSON Layer changes if dirty across all matching main building layers
         for main_layer in main_layers:
@@ -7236,7 +7980,7 @@ class CbmsmvDialog(QDialog):
             )
             return False
 
-        self._update_process_progress(55, "Saving Form 2 data...")
+        self._update_process_progress(1, "Saving Form 2 data...", total_items=3)
 
         # Reload any other non-modified duplicate layer instances pointing to the same file
         if geojson_saved:
@@ -7366,6 +8110,7 @@ class CbmsmvDialog(QDialog):
                         except Exception:
                             pass
         self._has_unsaved_table_edits = False
+        self._clear_move_point_undo_stack()
         getattr(self, "_update_save_discard_ui_state", lambda: None)()
 
         # 4. Determine validation ID to re-run
@@ -7397,7 +8142,7 @@ class CbmsmvDialog(QDialog):
 
         # Keep top-bar Restore Deleted (N) button count synchronized
         self._refresh_deleted_records_button()
-        self._update_process_progress(85, saved_msg)
+        self._update_process_progress(2, saved_msg, total_items=3)
 
         if val_id:
             self._rerun_validation_check(
@@ -7432,6 +8177,32 @@ class CbmsmvDialog(QDialog):
                 self.lbl_footer_status.setText("There are no unsaved changes to save.")
             getattr(self, "_update_save_discard_ui_state", lambda: None)()
             return False
+
+        # Dedicated Save / Cancel confirmation when saving from the Deleted Features page
+        is_deleted_page = hasattr(self, "main_stack") and self.main_stack.currentIndex() == 2
+        if is_deleted_page:
+            reply = QMessageBox.question(
+                self,
+                "Save Changes",
+                "Do you want to save your restored building point changes to disk?",
+                QMessageBox.Save | QMessageBox.Cancel,
+                QMessageBox.Save,
+            )
+            if reply != QMessageBox.Save:
+                return False
+
+            ok = self._save_changes(target_val_id=None, skip_rerun=True)
+            if ok:
+                self._populate_deleted_page()
+                rem = self._deleted_table.rowCount() if hasattr(self, "_deleted_table") else 0
+                QMessageBox.information(
+                    self,
+                    "Restored & Saved",
+                    "Restored building point(s) have been saved.\n"
+                    f"Remaining deleted building point(s): {rem:,}.\n\n"
+                    "Re-run validation to include the restored point(s) in the latest checks.",
+                )
+            return ok
 
         # Special Option-2 Post-Save Prompt when saving from the Recenter Points page
         is_recenter_page = hasattr(self, "main_stack") and self.main_stack.currentIndex() == 3
@@ -7657,6 +8428,7 @@ class CbmsmvDialog(QDialog):
         # 4. Clear pending in-memory Form 2 edits, caches, and table dirty flag
         self._pending_json_edits.clear()
         self._has_unsaved_table_edits = False
+        self._clear_move_point_undo_stack()
         self._cached_f2_index = None
         self._cached_ref_bldg_index = None
         if hasattr(self, "_uncommitted_fid_map") and isinstance(self._uncommitted_fid_map, dict):
@@ -7771,7 +8543,14 @@ class CbmsmvDialog(QDialog):
 
         alg_target = alg if alg is not None else reg_id
 
-        self._start_process_progress(f"Re-checking '{val_id}'...", maximum=100, initial=20)
+        _recheck_total = 100
+        try:
+            _ml = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+            if _ml and _ml.isValid() and _ml.featureCount() > 0:
+                _recheck_total = int(_ml.featureCount())
+        except Exception:
+            pass
+        self._start_process_progress(f"Re-checking '{val_id}'...", initial=0, total_items=_recheck_total)
 
         params = {
             "INPUT_DATA": form2_path,
@@ -7790,7 +8569,9 @@ class CbmsmvDialog(QDialog):
         feedback = ProcessingFeedbackBridge(self._log_info, self._log_warning, self._log_error)
         try:
             feedback.progressChanged.connect(
-                lambda p: self._update_process_progress(20 + int(float(p) * 0.70))
+                lambda p, _t=_recheck_total: self._update_process_progress(
+                    int((float(p) / 100.0) * _t), total_items=_t
+                )
             )
         except Exception:
             pass
@@ -7798,7 +8579,11 @@ class CbmsmvDialog(QDialog):
 
         try:
             result = processing.run(alg_target, params, context=self.context, feedback=feedback)
-            self._update_process_progress(92, f"Refreshing results for '{val_id}'...")
+            self._update_process_progress(
+                max(1, int(_recheck_total * 0.95)),
+                f"Refreshing results for '{val_id}'...",
+                total_items=_recheck_total,
+            )
         except Exception as exc:
             self._log_error(f"Execution error re-running '{val_id}': {exc}")
             QMessageBox.critical(
@@ -8177,7 +8962,7 @@ class CbmsmvDialog(QDialog):
         layers = self._find_all_main_building_layers()
         return layers[0] if layers else None
 
-    def _get_or_load_main_building_layer(self) -> Optional[QgsVectorLayer]:
+    def _get_or_load_main_building_layer(self, show_warning: bool = True) -> Optional[QgsVectorLayer]:
         """
         Locate the main Geotagged Building Points layer in the QGIS project matching
         the input file path. If not currently loaded, loads it into the project.
@@ -8220,7 +9005,7 @@ class CbmsmvDialog(QDialog):
         if fallback_layers:
             return fallback_layers[0]
 
-        if is_valid_qobject(self):
+        if show_warning and is_valid_qobject(self):
             QMessageBox.warning(
                 self,
                 "Building Points File Missing",
@@ -8456,6 +9241,7 @@ class CbmsmvDialog(QDialog):
                 )
                 self._dock_widget.closed.connect(self._on_dock_closed)
                 self._dock_widget.topLevelChanged.connect(self._on_dock_top_level_changed)
+                self._dock_widget._on_resized_callback = self._schedule_responsive_toolbar_sync
                 self._dock_widget.setStyleSheet(self.styleSheet())
 
             # Reparent central container to dock widget
@@ -8482,6 +9268,7 @@ class CbmsmvDialog(QDialog):
                 self.btn_dock.setText("Switch to Window Mode")
                 self.btn_dock.setToolTip("Undock to a floating standalone window (Ctrl+D)")
             self.settings.setValue("cbms_mv/is_docked", True)
+            self._schedule_responsive_toolbar_sync()
         finally:
             self._is_switching_dock = False
 
@@ -8525,6 +9312,7 @@ class CbmsmvDialog(QDialog):
             if self._central_container and self._central_container.layout():
                 self._central_container.layout().activate()
             self.settings.setValue("cbms_mv/is_docked", False)
+            self._schedule_responsive_toolbar_sync()
             if hasattr(self, "lbl_footer_status") and self.lbl_footer_status:
                 self.lbl_footer_status.setText("")
         finally:
@@ -8557,10 +9345,9 @@ class CbmsmvDialog(QDialog):
                 self._central_container.update()
             if self._dock_widget and is_valid_qobject(self._dock_widget):
                 w = self._dock_widget.widget()
-                if w and is_valid_qobject(w):
-                    w.setGeometry(self._dock_widget.rect())
-                    if w.layout():
-                        w.layout().activate()
+                if w and is_valid_qobject(w) and w.layout():
+                    w.layout().activate()
+            self._schedule_responsive_toolbar_sync()
         except Exception:
             pass
         if hasattr(self, "lbl_footer_status") and self.lbl_footer_status:
@@ -8573,7 +9360,9 @@ class CbmsmvDialog(QDialog):
         """Ensure child layout and stacked widgets recalibrate dimensions on dialog resize."""
         super().resizeEvent(event)
         try:
-            if hasattr(self, "_central_container") and is_valid_qobject(self._central_container):
+            if self.isMinimized():
+                return
+            if not getattr(self, "_is_docked", False) and hasattr(self, "_central_container") and is_valid_qobject(self._central_container):
                 self._central_container.setGeometry(self.rect())
                 if self._central_container.layout():
                     self._central_container.layout().activate()
@@ -8594,21 +9383,28 @@ class CbmsmvDialog(QDialog):
                 self._dialog_layout.activate()
             if hasattr(self, "_update_top_bar_responsive_mode"):
                 self._update_top_bar_responsive_mode()
+            if hasattr(self, "_schedule_responsive_toolbar_sync"):
+                self._schedule_responsive_toolbar_sync()
         except Exception:
             pass
 
     def changeEvent(self, event):
-        """Handle window state changes (e.g. Maximized, Normalized) and recalibrate layout."""
+        """Handle window state changes (e.g. Maximized, Minimized, Restored) and recalibrate layout."""
         super().changeEvent(event)
         try:
             if event.type() == QEvent.WindowStateChange:
-                if hasattr(self, "_central_container") and is_valid_qobject(self._central_container):
-                    self._central_container.setGeometry(self.rect())
-                    if self._central_container.layout():
-                        self._central_container.layout().activate()
-                    self._central_container.updateGeometry()
-                if hasattr(self, "_dialog_layout") and self._dialog_layout:
-                    self._dialog_layout.activate()
+                if self.isMinimized():
+                    return
+                if not getattr(self, "_is_docked", False):
+                    if hasattr(self, "_central_container") and is_valid_qobject(self._central_container):
+                        self._central_container.setGeometry(self.rect())
+                        if self._central_container.layout():
+                            self._central_container.layout().activate()
+                        self._central_container.updateGeometry()
+                    if hasattr(self, "_dialog_layout") and self._dialog_layout:
+                        self._dialog_layout.activate()
+                if hasattr(self, "_schedule_responsive_toolbar_sync"):
+                    self._schedule_responsive_toolbar_sync()
         except Exception:
             pass
 
@@ -8618,11 +9414,14 @@ class CbmsmvDialog(QDialog):
             return
         super().showEvent(event)
         try:
-            if hasattr(self, "_central_container") and is_valid_qobject(self._central_container):
-                self._central_container.setGeometry(self.rect())
-                if self._central_container.layout():
-                    self._central_container.layout().activate()
-                self._central_container.updateGeometry()
+            if not getattr(self, "_is_docked", False) and not self.isMinimized():
+                if hasattr(self, "_central_container") and is_valid_qobject(self._central_container):
+                    self._central_container.setGeometry(self.rect())
+                    if self._central_container.layout():
+                        self._central_container.layout().activate()
+                    self._central_container.updateGeometry()
+            if hasattr(self, "_schedule_responsive_toolbar_sync"):
+                self._schedule_responsive_toolbar_sync()
         except Exception:
             pass
         try:
@@ -8702,7 +9501,7 @@ class CbmsmvDialog(QDialog):
                     pass
 
             self._is_docked = False
-            self.settings.setValue("cbms_mv/is_docked", False)
+            # Preserve saved cbms_mv/is_docked preference so Dock Mode can restore on next launch
 
             if hasattr(self, "_active_review_dock") and self._active_review_dock:
                 dock = self._active_review_dock
@@ -9623,23 +10422,22 @@ class CbmsmvDialog(QDialog):
             return
         if hasattr(self, "_footer_progress_hide_timer") and self._footer_progress_hide_timer:
             self._footer_progress_hide_timer.stop()
-        self._footer_progress_total = int(total_items) if (total_items is not None and int(total_items) > 0) else None
+        self._footer_progress_total = (
+            int(total_items)
+            if (total_items is not None and int(total_items) > 0)
+            else (int(maximum) if maximum and int(maximum) > 0 else 100)
+        )
         if hasattr(self, "footer_progress_bar") and is_valid_qobject(self.footer_progress_bar):
-            if self._footer_progress_total is not None:
-                self.footer_progress_bar.setRange(0, self._footer_progress_total)
-                init_c = max(0, min(int(initial), self._footer_progress_total))
-                self.footer_progress_bar.setValue(init_c)
-                pct = int((init_c / self._footer_progress_total) * 100)
-                self.footer_progress_bar.setFormat(f"{init_c:,} / {self._footer_progress_total:,} ({pct}%)")
-            else:
-                self.footer_progress_bar.setRange(0, maximum)
-                if maximum > 0:
-                    self.footer_progress_bar.setValue(max(0, min(initial, maximum)))
-                self.footer_progress_bar.setFormat("%p%")
+            tot = self._footer_progress_total
+            self.footer_progress_bar.setRange(0, tot)
+            init_c = max(0, min(int(initial), tot))
+            self.footer_progress_bar.setValue(init_c)
+            pct = int((init_c / tot) * 100) if tot > 0 else 0
+            self.footer_progress_bar.setFormat(f"{init_c:,} / {tot:,} ({pct}%)")
             self.footer_progress_bar.setVisible(True)
         if label and hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
             self.lbl_footer_status.setText(label)
-        QApplication.processEvents()
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
     def _update_process_progress(
         self,
@@ -9670,7 +10468,7 @@ class CbmsmvDialog(QDialog):
                 self.footer_progress_bar.setFormat("%p%")
         if label and hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
             self.lbl_footer_status.setText(label)
-        QApplication.processEvents()
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
     def _finish_process_progress(self, final_label: Optional[str] = None, hide_delay_ms: int = 450) -> None:
         """Complete and smoothly auto-hide the unified bottom progress bar."""
@@ -9692,7 +10490,7 @@ class CbmsmvDialog(QDialog):
         self._footer_progress_total = None
         if final_label and hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
             self.lbl_footer_status.setText(final_label)
-        QApplication.processEvents()
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
     # -----------------------------------------------------------------------
     # Styling & Theming
@@ -10071,6 +10869,7 @@ class CbmsmvDialog(QDialog):
         self.lbl_kpi_layers.setText("0")
         self._pending_json_edits.clear()
         self._has_unsaved_table_edits = False
+        self._clear_move_point_undo_stack()
         self._result_layers.clear()
         self._execution_summary.clear()
         if hasattr(self, "results_tab_widget"):
