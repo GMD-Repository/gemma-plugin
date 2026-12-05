@@ -558,6 +558,33 @@ class CbmsmvDialog(QDialog):
         self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._save_shortcut.activated.connect(self._on_shortcut_save)
 
+        # Scoped Recenter Points & Map View shortcuts
+        self._recenter_next_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
+        self._recenter_next_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._recenter_next_shortcut.activated.connect(lambda: self._recenter_step_row(1))
+
+        self._recenter_prev_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Space"), self)
+        self._recenter_prev_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._recenter_prev_shortcut.activated.connect(lambda: self._recenter_step_row(-1))
+
+        self._move_point_shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
+        self._move_point_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._move_point_shortcut.activated.connect(self._on_shortcut_toggle_move_point)
+
+        # Scoped Keyboard Shortcuts Cheat-Sheet triggers (F1 and Ctrl+/)
+        self._shortcuts_f1 = QShortcut(QKeySequence("F1"), self)
+        self._shortcuts_f1.setContext(Qt.WidgetWithChildrenShortcut)
+        self._shortcuts_f1.activated.connect(self._show_shortcuts_dialog)
+
+        self._shortcuts_slash = QShortcut(QKeySequence("Ctrl+/"), self)
+        self._shortcuts_slash.setContext(Qt.WidgetWithChildrenShortcut)
+        self._shortcuts_slash.activated.connect(self._show_shortcuts_dialog)
+
+        # Scoped 1-click Auto-Style Layers shortcut (Package Style Loader)
+        self._auto_style_shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), self)
+        self._auto_style_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._auto_style_shortcut.activated.connect(lambda: self._quick_auto_style_layers(reorder=False))
+
         self._setup_dialog_icon()
         self._init_ui()
         self._apply_styling()
@@ -908,17 +935,19 @@ class CbmsmvDialog(QDialog):
         nav_bar = self._create_top_bar()
         container_layout.addWidget(nav_bar)
 
-        # 2. Main View Stack: Page 0 = Results Workspace, Page 1 = Configuration View, Page 2 = Restore Deleted View
+        # 2. Main View Stack: Page 0 = Results, Page 1 = Config, Page 2 = Restore Deleted, Page 3 = Recenter Points
         self.main_stack = QStackedWidget()
         self.main_stack.setObjectName("mainStack")
 
         self.page_results = self._create_page_results()
         self.page_config = self._create_page_config()
         self.page_deleted = self._create_page_deleted()
+        self.page_recenter = self._create_page_recenter()
 
-        self.main_stack.addWidget(self.page_results)  # index 0: Results
-        self.main_stack.addWidget(self.page_config)   # index 1: Configuration
-        self.main_stack.addWidget(self.page_deleted)  # index 2: Restore Deleted
+        self.main_stack.addWidget(self.page_results)   # index 0: Results
+        self.main_stack.addWidget(self.page_config)    # index 1: Configuration
+        self.main_stack.addWidget(self.page_deleted)   # index 2: Restore Deleted
+        self.main_stack.addWidget(self.page_recenter)  # index 3: Recenter Points
 
         # Backward compatibility alias
         self.tab_widget = self.config_tab_widget
@@ -962,8 +991,11 @@ class CbmsmvDialog(QDialog):
         bar_layout.addStretch()
 
         # Dock Toggle Button (Attribute Table style with native QGIS mDockify icon)
-        self.btn_dock = QPushButton("Switch to Dock Mode")
+        self.btn_dock = QToolButton()
+        self.btn_dock.setText("Switch to Dock Mode")
         self.btn_dock.setObjectName("btnDock")
+        self.btn_dock.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.btn_dock.setCursor(Qt.PointingHandCursor)
         dock_icon = QgsApplication.getThemeIcon("mDockify.svg")
         if not dock_icon.isNull():
             self.btn_dock.setIcon(dock_icon)
@@ -973,42 +1005,252 @@ class CbmsmvDialog(QDialog):
         self.btn_dock.clicked.connect(self.toggle_dock)
         bar_layout.addWidget(self.btn_dock)
 
+        # Recenter Points Button (in-window Page 3 toggle — placed between Dock Mode and Deleted Features)
+        self.btn_recenter_points = QToolButton()
+        self.btn_recenter_points.setText("Recenter Points")
+        self.btn_recenter_points.setObjectName("btnRecenterPoints")
+        self.btn_recenter_points.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.btn_recenter_points.setCursor(Qt.PointingHandCursor)
+        recenter_hdr_icon = QgsApplication.getThemeIcon("mActionMoveVertex.svg")
+        if recenter_hdr_icon.isNull():
+            recenter_hdr_icon = QgsApplication.getThemeIcon("mActionCapturePoint.svg")
+        if not recenter_hdr_icon.isNull():
+            self.btn_recenter_points.setIcon(recenter_hdr_icon)
+            self.btn_recenter_points.setIconSize(QSize(16, 16))
+        self.btn_recenter_points.setToolTip("Recenter Points — Review and recenter active Building Points on Map View")
+        self.btn_recenter_points.clicked.connect(self._toggle_recenter_view)
+        bar_layout.addWidget(self.btn_recenter_points)
+
         # Restore Deleted Building Points Button (in-window Page 2 toggle — no popup window)
-        self.btn_restore_deleted = QPushButton("Restore Deleted")
+        self.btn_restore_deleted = QToolButton()
+        self.btn_restore_deleted.setText("Deleted Features")
         self.btn_restore_deleted.setObjectName("btnRestoreDeleted")
+        self.btn_restore_deleted.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.btn_restore_deleted.setCursor(Qt.PointingHandCursor)
         restore_hdr_icon = QgsApplication.getThemeIcon("mActionUndo.svg")
         if not restore_hdr_icon.isNull():
             self.btn_restore_deleted.setIcon(restore_hdr_icon)
             self.btn_restore_deleted.setIconSize(QSize(16, 16))
-        self.btn_restore_deleted.setToolTip("Inspect and restore soft-deleted Building Points (is_deleted = true)")
+        self.btn_restore_deleted.setToolTip("Deleted Features — Inspect and restore soft-deleted Building Points (is_deleted = true)")
         self.btn_restore_deleted.clicked.connect(self._toggle_deleted_view)
         bar_layout.addWidget(self.btn_restore_deleted)
 
         # Map View Toggle Button (Live mini-map side panel across all tabs & Restore Deleted)
-        self.btn_feature_preview = QPushButton("Map View")
+        self.btn_feature_preview = QToolButton()
+        self.btn_feature_preview.setText("Map View")
         self.btn_feature_preview.setObjectName("btnFeaturePreview")
+        self.btn_feature_preview.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.btn_feature_preview.setCursor(Qt.PointingHandCursor)
         self.btn_feature_preview.setCheckable(True)
         self.btn_feature_preview.setChecked(False)
         preview_hdr_icon = QgsApplication.getThemeIcon("mActionZoomToSelected.svg")
         if not preview_hdr_icon.isNull():
             self.btn_feature_preview.setIcon(preview_hdr_icon)
             self.btn_feature_preview.setIconSize(QSize(16, 16))
-        self.btn_feature_preview.setToolTip("Show or hide the live Map View side panel")
+        self.btn_feature_preview.setToolTip("Map View — Show or hide the live Map View side panel")
         self.btn_feature_preview.clicked.connect(self._toggle_feature_preview)
         bar_layout.addWidget(self.btn_feature_preview)
 
         # View Switch Button
-        self.btn_header_config = QPushButton("Configuration")
+        self.btn_header_config = QToolButton()
+        self.btn_header_config.setText("Configuration")
         self.btn_header_config.setObjectName("btnHeaderConfig")
+        self.btn_header_config.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.btn_header_config.setCursor(Qt.PointingHandCursor)
         cfg_icon = QgsApplication.getThemeIcon("mActionOptions.svg")
         if not cfg_icon.isNull():
             self.btn_header_config.setIcon(cfg_icon)
             self.btn_header_config.setIconSize(QSize(16, 16))
-        self.btn_header_config.setToolTip("Configure input files, validation rules, and inspect logs")
+        self.btn_header_config.setToolTip("Configuration — Configure input files, validation rules, and inspect logs")
         self.btn_header_config.clicked.connect(self._toggle_view)
         bar_layout.addWidget(self.btn_header_config)
 
+        self._top_bar_buttons = [
+            self.btn_dock,
+            self.btn_recenter_points,
+            self.btn_restore_deleted,
+            self.btn_feature_preview,
+            self.btn_header_config,
+        ]
+        self._top_bar_compact_mode: Optional[bool] = None
+        QTimer.singleShot(0, self._update_top_bar_responsive_mode)
+
         return bar
+
+    def _update_top_bar_responsive_mode(self) -> None:
+        """
+        Switch top-bar buttons between icon-only (compact) and icon+text (expanded)
+        based on dialog/dock width and maximized/fullscreen state.
+        """
+        if not is_valid_qobject(self) or not hasattr(self, "_top_bar_buttons"):
+            return
+        try:
+            if getattr(self, "_is_docked", False) and getattr(self, "_dock_widget", None) and is_valid_qobject(self._dock_widget):
+                eff_width = self._dock_widget.width()
+                is_max = False
+            else:
+                eff_width = self.width()
+                is_max = bool(self.isMaximized() or self.isFullScreen())
+
+            compact = (not is_max) and (eff_width < 980)
+            if compact == getattr(self, "_top_bar_compact_mode", None):
+                return
+
+            self._top_bar_compact_mode = compact
+            style_mode = Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon
+            for btn in self._top_bar_buttons:
+                if not is_valid_qobject(btn):
+                    continue
+                btn.setToolButtonStyle(style_mode)
+                btn.setProperty("compact", compact)
+                st = btn.style()
+                if st:
+                    st.unpolish(btn)
+                    st.polish(btn)
+        except Exception:
+            pass
+
+    # Single Source of Truth for all keyboard shortcuts shown in the cheat sheet
+    SHORTCUTS_REGISTRY: List[Tuple[str, List[Tuple[str, str, str]]]] = [
+        (
+            "General",
+            [
+                ("Ctrl+Enter", "Run Map Validation", "Global"),
+                ("Ctrl+S", "Save changes to disk", "Global"),
+                ("Ctrl+D", "Toggle Dock / Window mode", "Global"),
+                ("F1 / Ctrl+/", "Open Keyboard Shortcuts cheat sheet", "Global"),
+            ],
+        ),
+        (
+            "Recenter Points",
+            [
+                ("Ctrl+Space", "Next visible point (marks Pending as Reviewed)", "Recenter Points"),
+                ("Ctrl+Shift+Space", "Previous visible point", "Recenter Points"),
+            ],
+        ),
+        (
+            "Map View",
+            [
+                ("Ctrl+M", "Toggle Move Point ON / OFF", "Map View / Recenter"),
+                ("Ctrl+Shift+L", "Auto-Style all loaded layers (QML)", "Map View"),
+            ],
+        ),
+        (
+            "Results & Tables",
+            [
+                ("Shift+Scroll", "Horizontal table scroll", "Tables"),
+            ],
+        ),
+    ]
+
+    def _show_shortcuts_dialog(self) -> None:
+        """Open a lightweight, theme-aware Keyboard Shortcuts cheat-sheet dialog."""
+        colors = self._get_theme_colors()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Keyboard Shortcuts")
+        dlg.setMinimumWidth(520)
+        dlg.setStyleSheet(f"""
+            QDialog {{
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+            }}
+            QLabel {{
+                color: {colors['text_primary']};
+                border: none;
+                background: transparent;
+            }}
+        """)
+
+        main_l = QVBoxLayout(dlg)
+        main_l.setContentsMargins(16, 14, 16, 14)
+        main_l.setSpacing(10)
+
+        lbl_hdr = QLabel("Keyboard Shortcuts")
+        lbl_hdr.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {colors['title']};")
+        main_l.addWidget(lbl_hdr)
+
+        lbl_sub = QLabel("Press Esc to close • Press F1 or Ctrl+/ anytime to open this list.")
+        lbl_sub.setStyleSheet(f"font-size: 11px; color: {colors['text_secondary']};")
+        main_l.addWidget(lbl_sub)
+
+        kbd_bg = "#2D3748" if self.is_dark else "#F1F5F9"
+        kbd_border = "#4A5568" if self.is_dark else "#CBD5E1"
+        kbd_fg = "#F8FAFC" if self.is_dark else "#0F172A"
+        scope_bg = "#1E293B" if self.is_dark else "#E2E8F0"
+        scope_fg = "#94A3B8" if self.is_dark else "#475569"
+
+        def _format_keycaps(keys_str: str) -> str:
+            parts = [p.strip() for p in keys_str.split(" / ")]
+            formatted_groups = []
+            for grp in parts:
+                tokens = grp.split("+")
+                # Handle trailing '+' edge cases if any
+                pills = [
+                    f"<span style='background-color:{kbd_bg}; color:{kbd_fg}; "
+                    f"border:1px solid {kbd_border}; border-radius:4px; "
+                    f"padding:2px 6px; font-family:Consolas, monospace; "
+                    f"font-size:11px; font-weight:bold;'>{tok}</span>"
+                    for tok in tokens if tok
+                ]
+                formatted_groups.append(" <span style='color:#64748B;'>+</span> ".join(pills))
+            return " <span style='color:#64748B;'>or</span> ".join(formatted_groups)
+
+        for section_title, items in self.SHORTCUTS_REGISTRY:
+            card = QFrame(dlg)
+            card.setStyleSheet(f"""
+                QFrame {{
+                    background-color: {colors['surface_elevated']};
+                    border: 1px solid {colors['border']};
+                    border-radius: 6px;
+                }}
+            """)
+            card_l = QVBoxLayout(card)
+            card_l.setContentsMargins(12, 8, 12, 10)
+            card_l.setSpacing(6)
+
+            lbl_sec = QLabel(section_title)
+            lbl_sec.setStyleSheet(
+                f"font-size: 11px; font-weight: bold; color: {colors['accent_light_text']}; "
+                "text-transform: uppercase; letter-spacing: 0.5px;"
+            )
+            card_l.addWidget(lbl_sec)
+
+            for keys_str, desc_str, scope_str in items:
+                row_l = QHBoxLayout()
+                row_l.setSpacing(10)
+
+                lbl_keys = QLabel(_format_keycaps(keys_str))
+                lbl_keys.setTextFormat(Qt.RichText)
+                lbl_keys.setMinimumWidth(165)
+                row_l.addWidget(lbl_keys)
+
+                lbl_desc = QLabel(desc_str)
+                lbl_desc.setWordWrap(True)
+                lbl_desc.setStyleSheet(f"font-size: 11px; color: {colors['text_primary']};")
+                row_l.addWidget(lbl_desc, stretch=1)
+
+                lbl_scope = QLabel(scope_str)
+                lbl_scope.setAlignment(Qt.AlignCenter)
+                lbl_scope.setStyleSheet(
+                    f"font-size: 10px; color: {scope_fg}; background-color: {scope_bg}; "
+                    f"border-radius: 4px; padding: 2px 6px;"
+                )
+                row_l.addWidget(lbl_scope)
+
+                card_l.addLayout(row_l)
+
+            main_l.addWidget(card)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_close = QPushButton("Close", dlg)
+        btn_close.setCursor(Qt.PointingHandCursor)
+        btn_close.setDefault(True)
+        btn_close.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_close)
+        main_l.addLayout(btn_row)
+
+        dlg.exec_()
 
     # -----------------------------------------------------------------------
     # View Switching & Navigation
@@ -1027,6 +1269,24 @@ class CbmsmvDialog(QDialog):
         else:
             self._switch_to_deleted()
 
+    def _toggle_recenter_view(self):
+        """Toggle between Results Workspace (Page 0) and Recenter Points View (Page 3)."""
+        if self.main_stack.currentIndex() == 3:
+            self._switch_to_results()
+        else:
+            self._switch_to_recenter()
+
+    def _reset_recenter_header_button(self):
+        """Restore the Recenter Points top-bar button label and icon."""
+        if hasattr(self, "btn_recenter_points") and is_valid_qobject(self.btn_recenter_points):
+            self.btn_recenter_points.setText("Recenter Points")
+            rc_ic = QgsApplication.getThemeIcon("mActionMoveVertex.svg")
+            if rc_ic.isNull():
+                rc_ic = QgsApplication.getThemeIcon("mActionCapturePoint.svg")
+            if not rc_ic.isNull():
+                self.btn_recenter_points.setIcon(rc_ic)
+            self.btn_recenter_points.setToolTip("Review and recenter active Building Points on Map View")
+
     def _switch_to_results(self):
         """Switch to Results Workspace (Page 0)."""
         self.main_stack.setCurrentIndex(0)
@@ -1036,6 +1296,7 @@ class CbmsmvDialog(QDialog):
             if not cfg_icon.isNull():
                 self.btn_header_config.setIcon(cfg_icon)
             self.btn_header_config.setToolTip("Configure input files, validation rules, and inspect logs")
+        self._reset_recenter_header_button()
         self._refresh_deleted_records_button()
 
     def _switch_to_config(self, tab_index: Optional[int] = None):
@@ -1049,6 +1310,7 @@ class CbmsmvDialog(QDialog):
             if not res_icon.isNull():
                 self.btn_header_config.setIcon(res_icon)
             self.btn_header_config.setToolTip("Return to Results Workspace")
+        self._reset_recenter_header_button()
         self._refresh_deleted_records_button()
 
     def _switch_to_deleted(self):
@@ -1066,6 +1328,27 @@ class CbmsmvDialog(QDialog):
             cfg_icon = QgsApplication.getThemeIcon("mActionOptions.svg")
             if not cfg_icon.isNull():
                 self.btn_header_config.setIcon(cfg_icon)
+        self._reset_recenter_header_button()
+
+    def _switch_to_recenter(self):
+        """Switch to in-window Recenter Points View (Page 3), load active GeoJSON points, and open Map View."""
+        self._populate_recenter_page()
+        self.main_stack.setCurrentIndex(3)
+        if hasattr(self, "btn_recenter_points") and is_valid_qobject(self.btn_recenter_points):
+            self.btn_recenter_points.setText("Back to Results")
+            res_icon = QgsApplication.getThemeIcon("mActionShowTable.svg")
+            if not res_icon.isNull():
+                self.btn_recenter_points.setIcon(res_icon)
+            self.btn_recenter_points.setToolTip("Return to Validation Results")
+        if hasattr(self, "btn_header_config"):
+            self.btn_header_config.setText("Configuration")
+            cfg_icon = QgsApplication.getThemeIcon("mActionOptions.svg")
+            if not cfg_icon.isNull():
+                self.btn_header_config.setIcon(cfg_icon)
+        self._refresh_deleted_records_button()
+        if hasattr(self, "_preview_panel") and not self._preview_panel.isVisible():
+            self._toggle_feature_preview(force_visible=True)
+        getattr(self, "_update_save_discard_ui_state", lambda: None)()
 
     # -----------------------------------------------------------------------
     # Page 1: Configuration View
@@ -1510,7 +1793,7 @@ class CbmsmvDialog(QDialog):
         if not restore_ic.isNull():
             self.btn_restore_deleted.setIcon(restore_ic)
         self.btn_restore_deleted.setText(
-            f"Restore Deleted ({del_count:,})" if del_count > 0 else "Restore Deleted"
+            f"Deleted Features ({del_count:,})" if del_count > 0 else "Deleted Features"
         )
         self.btn_restore_deleted.setToolTip(
             f"{del_count:,} soft-deleted Building Point(s) (is_deleted = true). Click to review and restore."
@@ -1907,6 +2190,670 @@ class CbmsmvDialog(QDialog):
         getattr(self, "_update_save_discard_ui_state", lambda: None)()
 
     # -----------------------------------------------------------------------
+    # Page 3: Recenter Building Points View (Active GeoJSON Features)
+    # -----------------------------------------------------------------------
+    def _create_page_recenter(self) -> QWidget:
+        """Create the lightweight, low-RAM in-window Recenter Points view (Page 3 of main_stack)."""
+        colors = self._get_theme_colors()
+        page = QWidget()
+        page.setObjectName("pageRecenter")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
+
+        # Header Card
+        header_box = QFrame(page)
+        header_box.setStyleSheet(f"""
+            QFrame {{
+                background-color: {colors['surface_elevated']};
+                border: 1px solid {colors['border']};
+                border-radius: 6px;
+            }}
+        """)
+        header_l = QVBoxLayout(header_box)
+        header_l.setContentsMargins(10, 8, 10, 8)
+        header_l.setSpacing(2)
+
+        lbl_title = QLabel("Recenter Building Points (Active Features)")
+        lbl_title.setStyleSheet(f"font-weight: bold; font-size: 12px; color: {colors['title']}; border: none;")
+        header_l.addWidget(lbl_title)
+
+        self._lbl_recenter_sub = QLabel(
+            "0 / 0 reviewed • 0 moved • Shortcuts: Ctrl+Space (Next), Ctrl+Shift+Space (Prev), Ctrl+M (Move Point)"
+        )
+        self._lbl_recenter_sub.setWordWrap(True)
+        self._lbl_recenter_sub.setStyleSheet(f"font-size: 11px; color: {colors['text_secondary']}; border: none;")
+        header_l.addWidget(self._lbl_recenter_sub)
+        layout.addWidget(header_box)
+
+        # Toolbar
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
+
+        self._edit_recenter_filter = QLineEdit(page)
+        self._edit_recenter_filter.setPlaceholderText("Filter FID, map_uuid, ea_geocode, bsn, remarks...")
+        self._edit_recenter_filter.setClearButtonEnabled(True)
+        self._edit_recenter_filter.setMinimumWidth(160)
+        self._edit_recenter_filter.textChanged.connect(self._apply_recenter_filter)
+        toolbar.addWidget(self._edit_recenter_filter, stretch=1)
+
+        self._combo_recenter_state = QComboBox(page)
+        self._combo_recenter_state.addItem("All", "all")
+        self._combo_recenter_state.addItem("Pending Only", "pending")
+        self._combo_recenter_state.addItem("Moved Only", "moved")
+        self._combo_recenter_state.addItem("Reviewed Only", "reviewed")
+        self._combo_recenter_state.setToolTip("Filter features by recentering session state")
+        self._combo_recenter_state.currentIndexChanged.connect(self._apply_recenter_filter)
+        toolbar.addWidget(self._combo_recenter_state)
+
+        self._btn_recenter_prev = QPushButton("Prev", page)
+        prev_ic = QgsApplication.getThemeIcon("mActionBack.svg")
+        if not prev_ic.isNull():
+            self._btn_recenter_prev.setIcon(prev_ic)
+        self._btn_recenter_prev.setCursor(Qt.PointingHandCursor)
+        self._btn_recenter_prev.setToolTip("Go to previous visible feature (Ctrl+Shift+Space)")
+        self._btn_recenter_prev.clicked.connect(lambda: self._recenter_step_row(-1))
+        toolbar.addWidget(self._btn_recenter_prev)
+
+        self._btn_recenter_next = QPushButton("Next", page)
+        next_ic = QgsApplication.getThemeIcon("mActionForward.svg")
+        if not next_ic.isNull():
+            self._btn_recenter_next.setIcon(next_ic)
+        self._btn_recenter_next.setCursor(Qt.PointingHandCursor)
+        self._btn_recenter_next.setToolTip("Go to next visible feature (Ctrl+Space)")
+        self._btn_recenter_next.clicked.connect(lambda: self._recenter_step_row(1))
+        toolbar.addWidget(self._btn_recenter_next)
+
+        is_dirty = self._has_unsaved_changes()
+
+        self._btn_recenter_discard = QPushButton("Discard", page)
+        self._btn_recenter_discard.setObjectName("btnDiscardChanges")
+        discard_ic = QgsApplication.getThemeIcon("mActionUndo.svg")
+        if not discard_ic.isNull():
+            self._btn_recenter_discard.setIcon(discard_ic)
+        self._btn_recenter_discard.setCursor(Qt.PointingHandCursor)
+        self._btn_recenter_discard.setToolTip("Discard all unsaved edits and restore records to their last saved state")
+        self._btn_recenter_discard.setVisible(is_dirty)
+        self._btn_recenter_discard.setEnabled(is_dirty)
+        self._btn_recenter_discard.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['danger_bg']};
+                color: {colors['danger_text']};
+                font-weight: bold;
+                padding: 5px 10px;
+                border-radius: 4px;
+                border: 1px solid {colors['danger_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['danger_hover']};
+                color: {colors['danger_active_text']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
+        self._btn_recenter_discard.clicked.connect(self._on_recenter_discard_clicked)
+        toolbar.addWidget(self._btn_recenter_discard)
+
+        self._btn_recenter_save = QPushButton("Save Changes", page)
+        self._btn_recenter_save.setObjectName("btnSaveChanges")
+        save_ic = QgsApplication.getThemeIcon("mActionSaveEdits.svg")
+        if not save_ic.isNull():
+            self._btn_recenter_save.setIcon(save_ic)
+        self._btn_recenter_save.setCursor(Qt.PointingHandCursor)
+        self._btn_recenter_save.setToolTip("Commit edits on GeoJSON to disk (Ctrl+S)")
+        self._btn_recenter_save.setEnabled(is_dirty)
+        self._btn_recenter_save.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                font-weight: bold;
+                padding: 5px 12px;
+                border-radius: 4px;
+                border: 1px solid {colors['accent_light_border']};
+                font-size: 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+            QPushButton:disabled {{
+                background-color: {colors['disabled_bg']};
+                color: {colors['disabled_text']};
+                border-color: {colors['disabled_border']};
+            }}
+        """)
+        self._btn_recenter_save.clicked.connect(lambda: self._prompt_save_confirmation(None))
+        toolbar.addWidget(self._btn_recenter_save)
+
+        layout.addLayout(toolbar)
+
+        # Compact 8-column Table (low-RAM friendly)
+        self._recenter_table = QTableWidget(page)
+        self._recenter_table.setColumnCount(8)
+        self._recenter_table.setHorizontalHeaderLabels([
+            "State",
+            "FID",
+            "map_uuid",
+            "ea_geocode",
+            "bsn",
+            "longitude",
+            "latitude",
+            "remarks",
+        ])
+        self._recenter_table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self._recenter_table.horizontalHeader().setStretchLastSection(True)
+        self._recenter_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._recenter_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._recenter_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._recenter_table.setAlternatingRowColors(True)
+        self._recenter_table.verticalHeader().setVisible(True)
+        self._recenter_table.setSortingEnabled(True)
+        enable_shift_scroll(self._recenter_table)
+
+        self._recenter_table.cellClicked.connect(lambda r, _c: self._recenter_focus_row(r))
+        self._recenter_table.verticalHeader().sectionClicked.connect(lambda r: self._recenter_focus_row(r))
+        layout.addWidget(self._recenter_table, stretch=1)
+
+        self._recenter_main_layer: Optional[QgsVectorLayer] = None
+        self._recenter_states: Dict[int, str] = {}  # fid -> "Pending" | "Reviewed" | "Moved"
+        self._recenter_moved_coords: Dict[int, Tuple[str, str, str]] = {}  # fid -> (map_uuid, lon, lat)
+        self._recenter_current_fid: Optional[int] = None
+
+        return page
+
+    def _on_recenter_discard_clicked(self) -> None:
+        """Discard unsaved GeoJSON edits from Recenter Points and refresh table coordinates."""
+        if self._prompt_discard_confirmation(None):
+            if hasattr(self, "_recenter_moved_coords"):
+                self._recenter_moved_coords.clear()
+            self._populate_recenter_page()
+
+    def _sync_recentered_coords_to_form2(
+        self,
+        moved_coords: Dict[int, Tuple[str, str, str]],
+    ) -> Tuple[bool, int, int, str]:
+        """
+        Sync recentered GeoJSON coordinates (longitude, latitude) into all matching
+        map_uuid rows of the Form 2 CSV/JSON datafile on disk.
+        Returns (success, matched_rows_updated, unmatched_points_count, message).
+        """
+        form2_path = self.file_form2.filePath().strip() if hasattr(self, "file_form2") else ""
+        if not form2_path or not os.path.exists(form2_path):
+            return False, 0, 0, "Form 2 Data File is not configured or does not exist on disk."
+
+        # Build uuid_lower -> (lon_str, lat_str)
+        uuid_to_coords: Dict[str, Tuple[str, str]] = {}
+        blank_uuid_pts = 0
+        for _fid, (u_raw, lon_s, lat_s) in (moved_coords or {}).items():
+            u_clean = str(u_raw or "").strip().lower()
+            if not u_clean:
+                blank_uuid_pts += 1
+                continue
+            uuid_to_coords[u_clean] = (str(lon_s), str(lat_s))
+
+        if not uuid_to_coords:
+            return True, 0, blank_uuid_pts, "No moved points with a valid map_uuid to sync."
+
+        matched_uuids = set()
+        updated_rows = 0
+
+        if form2_path.lower().endswith(".csv"):
+            try:
+                with open(form2_path, "r", encoding="utf-8-sig", newline="") as f:
+                    reader = csv.reader(f)
+                    try:
+                        header = next(reader)
+                    except StopIteration:
+                        return False, 0, len(uuid_to_coords), "Form 2 CSV file is empty."
+                    rows = list(reader)
+            except Exception as e:
+                return False, 0, len(uuid_to_coords), f"Failed to read Form 2 CSV file:\n{e}"
+
+            header_lower = [h.strip().lower() for h in header]
+            uuid_idx = None
+            for cand in ("mapid", "df_mapid", "map_uuid", "df_map_uuid", "uuid", "df_uuid"):
+                if cand in header_lower:
+                    uuid_idx = header_lower.index(cand)
+                    break
+            if uuid_idx is None:
+                return False, 0, len(uuid_to_coords), "Form 2 CSV has no map_uuid/mapid column."
+
+            x_indices = [
+                i for i, h in enumerate(header_lower)
+                if h in ("x_current", "df_x_current", "longitude", "df_longitude")
+            ]
+            y_indices = [
+                i for i, h in enumerate(header_lower)
+                if h in ("y_current", "df_y_current", "latitude", "df_latitude")
+            ]
+            if not x_indices and not y_indices:
+                return False, 0, len(uuid_to_coords), "Form 2 CSV has no coordinate columns (x_current/y_current)."
+
+            updated_var_idx = header_lower.index("updated_columns") if "updated_columns" in header_lower else None
+            if updated_var_idx is None:
+                header.append("updated_columns")
+                header_lower.append("updated_columns")
+                updated_var_idx = len(header) - 1
+                for r in rows:
+                    r.append("")
+
+            for row in rows:
+                if uuid_idx >= len(row):
+                    continue
+                row_uuid = str(row[uuid_idx]).strip().lower()
+                if row_uuid not in uuid_to_coords:
+                    continue
+                lon_s, lat_s = uuid_to_coords[row_uuid]
+                while len(row) < len(header):
+                    row.append("")
+                changed_cols: List[str] = []
+                for xi in x_indices:
+                    row[xi] = lon_s
+                    col_n = header[xi]
+                    changed_cols.append(col_n[3:] if col_n.lower().startswith("df_") else col_n)
+                for yi in y_indices:
+                    row[yi] = lat_s
+                    col_n = header[yi]
+                    changed_cols.append(col_n[3:] if col_n.lower().startswith("df_") else col_n)
+                if changed_cols and updated_var_idx is not None:
+                    existing_val = str(row[updated_var_idx]).strip()
+                    existing_tokens = [t.strip() for t in existing_val.split("|") if t.strip()]
+                    row[updated_var_idx] = "|".join(list(dict.fromkeys(existing_tokens + changed_cols)))
+                matched_uuids.add(row_uuid)
+                updated_rows += 1
+
+            if updated_rows > 0:
+                tmp_file = form2_path + ".tmp"
+                try:
+                    with open(tmp_file, "w", encoding="utf-8", newline="") as f:
+                        writer = csv.writer(f)
+                        writer.writerow(header)
+                        writer.writerows(rows)
+                    try:
+                        os.replace(tmp_file, form2_path)
+                    except PermissionError:
+                        with open(form2_path, "w", encoding="utf-8", newline="") as f:
+                            writer = csv.writer(f)
+                            writer.writerow(header)
+                            writer.writerows(rows)
+                except PermissionError as e:
+                    return False, 0, len(uuid_to_coords), (
+                        f"Permission denied while writing Form 2 CSV:\n{e}\n\n"
+                        "Please close Microsoft Excel (or any app viewing this CSV) and try again."
+                    )
+                except Exception as e:
+                    return False, 0, len(uuid_to_coords), f"Error writing Form 2 CSV:\n{e}"
+                finally:
+                    if os.path.exists(tmp_file):
+                        try:
+                            os.remove(tmp_file)
+                        except Exception:
+                            pass
+        elif form2_path.lower().endswith(".json"):
+            try:
+                with open(form2_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception as e:
+                return False, 0, len(uuid_to_coords), f"Failed to read Form 2 JSON file:\n{e}"
+
+            records = []
+            if isinstance(data, list):
+                records = data
+            elif isinstance(data, dict):
+                for key in ("records", "features", "data", "cover_page"):
+                    if key in data and isinstance(data[key], list):
+                        records = data[key]
+                        break
+                if not records:
+                    records = [data]
+
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                props = rec.get("properties", rec) if isinstance(rec.get("properties"), dict) else rec
+                if not isinstance(props, dict):
+                    continue
+                rec_uuid = ""
+                for k, v in props.items():
+                    if str(k).strip().lower() in ("map_uuid", "df_map_uuid", "mapid", "df_mapid", "uuid"):
+                        rec_uuid = str(v or "").strip().lower()
+                        break
+                if rec_uuid not in uuid_to_coords:
+                    continue
+                lon_s, lat_s = uuid_to_coords[rec_uuid]
+                for k in list(props.keys()):
+                    kl = str(k).strip().lower()
+                    if kl in ("x_current", "df_x_current", "longitude", "df_longitude"):
+                        props[k] = lon_s
+                    elif kl in ("y_current", "df_y_current", "latitude", "df_latitude"):
+                        props[k] = lat_s
+                matched_uuids.add(rec_uuid)
+                updated_rows += 1
+
+            if updated_rows > 0:
+                try:
+                    with open(form2_path, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=2)
+                except Exception as e:
+                    return False, 0, len(uuid_to_coords), f"Error writing Form 2 JSON:\n{e}"
+        else:
+            return False, 0, len(uuid_to_coords), "Unsupported Form 2 file format (expected .csv or .json)."
+
+        # Reload any loaded Form 2 layer in QGIS project
+        if updated_rows > 0 and self.project:
+            for lyr in self.project.mapLayers().values():
+                if lyr.name().startswith("Form 2 (") or (hasattr(lyr, "source") and lyr.source() == form2_path):
+                    try:
+                        lyr.dataProvider().forceReload()
+                        lyr.updateFields()
+                        lyr.triggerRepaint()
+                    except Exception:
+                        pass
+            self._cached_f2_index = None
+
+        unmatched_pts = (len(uuid_to_coords) - len(matched_uuids)) + blank_uuid_pts
+        return True, updated_rows, unmatched_pts, (
+            f"Synced {updated_rows:,} matching Form 2 row(s)"
+            + (f" ({unmatched_pts:,} moved point(s) had no CSV match)" if unmatched_pts > 0 else "")
+            + "."
+        )
+
+    def _populate_recenter_page(self) -> None:
+        """Load all active (non-deleted) features from the Building Points GeoJSON into the Recenter table."""
+        if not hasattr(self, "_recenter_table") or not is_valid_qobject(self._recenter_table):
+            return
+
+        main_layer = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+        self._recenter_main_layer = main_layer
+        table = self._recenter_table
+
+        if not main_layer or not main_layer.isValid():
+            table.setRowCount(0)
+            self._lbl_recenter_sub.setText(
+                "No Building Points (.geojson) layer loaded. Select a Building Points file in Configuration first."
+            )
+            return
+
+        flds = main_layer.fields()
+        def _lookup(*cands: str) -> int:
+            for c in cands:
+                idx = flds.lookupField(c)
+                if idx != -1:
+                    return idx
+            return -1
+
+        del_idx = _lookup("is_deleted", "sf_is_deleted")
+        uuid_idx = _lookup("map_uuid", "sf_map_uuid", "mapid", "uuid")
+        ea_idx = _lookup("ea_geocode", "sf_ea_geocode", "geocode")
+        bsn_idx = _lookup("bsn", "sf_bsn")
+        lon_idx = _lookup("longitude", "sf_longitude", "longitud")
+        lat_idx = _lookup("latitude", "sf_latitude", "latitud")
+        rem_idx = _lookup("remarks", "sf_remarks")
+
+        subset = [i for i in (del_idx, uuid_idx, ea_idx, bsn_idx, lon_idx, lat_idx, rem_idx) if i != -1]
+        req = QgsFeatureRequest()
+        req.setFlags(QgsFeatureRequest.NoGeometry)
+        req.setSubsetOfAttributes(subset)
+
+        rows_data = []
+        for feat in main_layer.getFeatures(req):
+            if del_idx != -1:
+                dv = feat.attribute(del_idx)
+                if dv is True or (dv is not None and dv != NULL and str(dv).strip().lower() in ("true", "1", "t", "yes", "deleted")):
+                    continue
+            fid_int = int(feat.id())
+            def _fmt(idx: int) -> str:
+                if idx == -1:
+                    return ""
+                v = feat.attribute(idx)
+                return "" if (v is None or v == NULL) else str(v).strip()
+
+            rows_data.append((
+                fid_int,
+                _fmt(uuid_idx),
+                _fmt(ea_idx),
+                _fmt(bsn_idx),
+                _fmt(lon_idx),
+                _fmt(lat_idx),
+                _fmt(rem_idx),
+            ))
+
+        rows_data.sort(key=lambda x: x[0])
+
+        table.setProperty("is_populating", True)
+        table.setSortingEnabled(False)
+        table.setUpdatesEnabled(False)
+        try:
+            table.setRowCount(len(rows_data))
+            for r, (fid_int, u_s, ea_s, bsn_s, lon_s, lat_s, rem_s) in enumerate(rows_data):
+                state = self._recenter_states.get(fid_int, "Pending")
+
+                st_item = SortableTableWidgetItem(state)
+                st_item.setData(Qt.UserRole, state.lower())
+                st_item.setData(Qt.UserRole + 1, fid_int)
+                st_item.setTextAlignment(Qt.AlignCenter)
+                self._apply_recenter_state_style(st_item, state)
+                table.setItem(r, 0, st_item)
+
+                fid_item = SortableTableWidgetItem(str(fid_int))
+                fid_item.setData(Qt.UserRole, fid_int)
+                fid_item.setTextAlignment(Qt.AlignCenter)
+                table.setItem(r, 1, fid_item)
+
+                u_item = SortableTableWidgetItem(u_s)
+                u_item.setData(Qt.UserRole, u_s.lower())
+                table.setItem(r, 2, u_item)
+
+                ea_item = SortableTableWidgetItem(ea_s)
+                ea_item.setData(Qt.UserRole, ea_s.lower())
+                table.setItem(r, 3, ea_item)
+
+                bsn_item = SortableTableWidgetItem(bsn_s)
+                bsn_item.setData(Qt.UserRole, bsn_s.lower())
+                bsn_item.setTextAlignment(Qt.AlignCenter)
+                table.setItem(r, 4, bsn_item)
+
+                lon_item = SortableTableWidgetItem(lon_s)
+                lon_item.setData(Qt.UserRole, lon_s)
+                table.setItem(r, 5, lon_item)
+
+                lat_item = SortableTableWidgetItem(lat_s)
+                lat_item.setData(Qt.UserRole, lat_s)
+                table.setItem(r, 6, lat_item)
+
+                rem_item = SortableTableWidgetItem(rem_s)
+                rem_item.setData(Qt.UserRole, rem_s.lower())
+                table.setItem(r, 7, rem_item)
+        finally:
+            table.setSortingEnabled(True)
+            table.sortItems(1, Qt.AscendingOrder)
+            table.setUpdatesEnabled(True)
+            table.setProperty("is_populating", False)
+
+        # Compact default column widths
+        table.setColumnWidth(0, 82)
+        table.setColumnWidth(1, 64)
+        table.setColumnWidth(2, 175)
+        table.setColumnWidth(3, 125)
+        table.setColumnWidth(4, 70)
+        table.setColumnWidth(5, 105)
+        table.setColumnWidth(6, 105)
+
+        self._apply_recenter_filter()
+        self._update_recenter_progress_label()
+
+    def _apply_recenter_state_style(self, item: QTableWidgetItem, state: str) -> None:
+        """Apply subtle status color to the Recenter table State cell."""
+        s = str(state or "Pending").strip().lower()
+        if s == "moved":
+            item.setForeground(QColor("#4ADE80" if self.is_dark else "#15803D"))
+            item.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        elif s == "reviewed":
+            item.setForeground(QColor("#60A5FA" if self.is_dark else "#1D4ED8"))
+            item.setFont(QFont("Segoe UI", 9))
+        else:
+            item.setForeground(QColor(self._get_theme_colors()["text_secondary"]))
+            item.setFont(QFont("Segoe UI", 9))
+
+    def _mark_recenter_row_state(self, row: int, new_state: str) -> None:
+        """Update session state ('Pending' | 'Reviewed' | 'Moved') for a Recenter table row."""
+        table = getattr(self, "_recenter_table", None)
+        if table is None or not is_valid_qobject(table) or not (0 <= row < table.rowCount()):
+            return
+        st_item = table.item(row, 0)
+        if st_item is None:
+            return
+        fid_val = st_item.data(Qt.UserRole + 1)
+        # Never downgrade 'Moved' back to 'Reviewed'
+        cur_state = st_item.text().strip()
+        if cur_state == "Moved" and new_state == "Reviewed":
+            return
+        if fid_val is not None:
+            self._recenter_states[int(fid_val)] = new_state
+        prev_pop = bool(table.property("is_populating"))
+        table.setProperty("is_populating", True)
+        try:
+            st_item.setText(new_state)
+            st_item.setData(Qt.UserRole, new_state.lower())
+            self._apply_recenter_state_style(st_item, new_state)
+        finally:
+            table.setProperty("is_populating", prev_pop)
+        self._update_recenter_progress_label()
+
+    def _update_recenter_progress_label(self) -> None:
+        """Update the Recenter Points header counter with reviewed & moved counts."""
+        table = getattr(self, "_recenter_table", None)
+        lbl = getattr(self, "_lbl_recenter_sub", None)
+        if table is None or lbl is None or not is_valid_qobject(table) or not is_valid_qobject(lbl):
+            return
+        total = table.rowCount()
+        moved = 0
+        reviewed = 0
+        visible = 0
+        for r in range(total):
+            if not table.isRowHidden(r):
+                visible += 1
+            it = table.item(r, 0)
+            st = it.text().strip().lower() if it else ""
+            if st == "moved":
+                moved += 1
+                reviewed += 1
+            elif st == "reviewed":
+                reviewed += 1
+        vis_part = f" • Showing {visible:,}" if visible != total else ""
+        lbl.setText(
+            f"{reviewed:,} / {total:,} reviewed • {moved:,} moved{vis_part} • "
+            "Shortcuts: Ctrl+Space (Next), Ctrl+Shift+Space (Prev), Ctrl+M (Move Point)"
+        )
+
+    def _apply_recenter_filter(self, *_args) -> None:
+        """Filter Recenter Points rows by text query and session state."""
+        table = getattr(self, "_recenter_table", None)
+        if table is None or not is_valid_qobject(table):
+            return
+        search_txt = self._edit_recenter_filter.text().strip().lower() if hasattr(self, "_edit_recenter_filter") else ""
+        state_mode = self._combo_recenter_state.currentData() if hasattr(self, "_combo_recenter_state") else "all"
+        for r in range(table.rowCount()):
+            st_item = table.item(r, 0)
+            st_val = st_item.text().strip().lower() if st_item else "pending"
+            match_state = (state_mode == "all") or (st_val == state_mode)
+            match_text = True
+            if search_txt:
+                match_text = False
+                for c in range(1, table.columnCount()):
+                    it = table.item(r, c)
+                    if it and search_txt in it.text().lower():
+                        match_text = True
+                        break
+            table.setRowHidden(r, not (match_state and match_text))
+        self._update_recenter_progress_label()
+
+    def _recenter_focus_row(self, row: int) -> None:
+        """Select and focus a Recenter Points row in Map View (or main canvas fallback if hidden)."""
+        table = getattr(self, "_recenter_table", None)
+        ml = getattr(self, "_recenter_main_layer", None)
+        if table is None or not is_valid_qobject(table) or not (0 <= row < table.rowCount()):
+            return
+        if not ml or not ml.isValid():
+            ml = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+            self._recenter_main_layer = ml
+        if not ml or not ml.isValid():
+            return
+
+        st_item = table.item(row, 0)
+        if st_item is None:
+            return
+        fid_val = st_item.data(Qt.UserRole + 1)
+        if fid_val is None:
+            return
+        fid_int = int(fid_val)
+        self._recenter_current_fid = fid_int
+
+        table.selectRow(row)
+        table.scrollToItem(st_item, QAbstractItemView.EnsureVisible)
+
+        feat = ml.getFeature(fid_int)
+        if not feat or not feat.isValid():
+            return
+
+        self._preview_last_row_ctx = (None, table, row)
+        if self._is_builtin_map_view_visible():
+            self._schedule_feature_preview(ml, feat)
+            if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                self.lbl_footer_status.setText(f"Recenter: focused FID #{fid_int} in Map View")
+        elif self.iface:
+            try:
+                canvas = self.iface.mapCanvas()
+                self.iface.setActiveLayer(ml)
+                ml.selectByIds([fid_int])
+                if ml.isSpatial():
+                    self._zoom_main_canvas_to_feature(ml, feat)
+                    canvas.flashFeatureIds(ml, [fid_int])
+                if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+                    self.lbl_footer_status.setText(f"Recenter: zoomed to FID #{fid_int} on Map Canvas")
+            except Exception:
+                pass
+
+    def _recenter_step_row(self, delta: int) -> None:
+        """Advance (+1) or step back (-1) to the next/previous visible row in the Recenter table."""
+        if not is_valid_qobject(self) or not hasattr(self, "main_stack") or self.main_stack.currentIndex() != 3:
+            return
+        table = getattr(self, "_recenter_table", None)
+        if table is None or not is_valid_qobject(table) or table.rowCount() == 0:
+            return
+
+        visible_rows = [r for r in range(table.rowCount()) if not table.isRowHidden(r)]
+        if not visible_rows:
+            return
+
+        cur_row = table.currentRow()
+        if cur_row in visible_rows:
+            if delta > 0:
+                self._mark_recenter_row_state(cur_row, "Reviewed")
+            pos = visible_rows.index(cur_row)
+            next_pos = max(0, min(len(visible_rows) - 1, pos + delta))
+            target_row = visible_rows[next_pos]
+        else:
+            target_row = visible_rows[0] if delta >= 0 else visible_rows[-1]
+
+        self._recenter_focus_row(target_row)
+
+    def _on_shortcut_toggle_move_point(self) -> None:
+        """Keyboard shortcut (Ctrl+M): toggle Move Point mode in the built-in Map View."""
+        if not is_valid_qobject(self):
+            return
+        btn = getattr(self, "_btn_preview_move_point", None)
+        if btn is None or not is_valid_qobject(btn):
+            return
+        if hasattr(self, "_preview_panel") and not self._preview_panel.isVisible():
+            self._toggle_feature_preview(force_visible=True)
+        btn.setChecked(not btn.isChecked())
+
+    # -----------------------------------------------------------------------
     # Collapsible Live Features Preview Side Panel (All Tabs + Restore Deleted)
     # -----------------------------------------------------------------------
     def _create_feature_preview_panel(self) -> QWidget:
@@ -1974,9 +2921,102 @@ class CbmsmvDialog(QDialog):
         self._btn_preview_move_point.toggled.connect(self._on_preview_move_point_toggled)
         hdr_row.addWidget(self._btn_preview_move_point)
 
+        self._btn_preview_reset_zoom = QPushButton("Reset Zoom")
+        self._btn_preview_reset_zoom.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_reset_zoom.setFixedHeight(24)
+        rz_ic = QgsApplication.getThemeIcon("mActionZoomToSelected.svg")
+        if rz_ic.isNull():
+            rz_ic = QgsApplication.getThemeIcon("mActionZoomIn.svg")
+        if not rz_ic.isNull():
+            self._btn_preview_reset_zoom.setIcon(rz_ic)
+            self._btn_preview_reset_zoom.setIconSize(QSize(13, 13))
+        self._btn_preview_reset_zoom.setToolTip(
+            "Reset Map View zoom back to the default ~45 m close-up around the selected point"
+        )
+        self._btn_preview_reset_zoom.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+        """)
+        self._btn_preview_reset_zoom.clicked.connect(self._reset_preview_zoom)
+        hdr_row.addWidget(self._btn_preview_reset_zoom)
+
+        # Compact Split Button for 1-click Auto-Style & Full Package Style Loader
+        self._btn_preview_styles = QToolButton()
+        self._btn_preview_styles.setText("Styles")
+        self._btn_preview_styles.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._btn_preview_styles.setPopupMode(QToolButton.MenuButtonPopup)
+        self._btn_preview_styles.setCursor(Qt.PointingHandCursor)
+        self._btn_preview_styles.setFixedHeight(24)
+        st_ic = QgsApplication.getThemeIcon("symbology.svg")
+        if st_ic.isNull():
+            st_ic = QgsApplication.getThemeIcon("mActionStyleManager.svg")
+        if not st_ic.isNull():
+            self._btn_preview_styles.setIcon(st_ic)
+            self._btn_preview_styles.setIconSize(QSize(13, 13))
+        self._btn_preview_styles.setToolTip(
+            "Click to auto-style all loaded layers with official QML styles (Ctrl+Shift+L).\n"
+            "Click the arrow to open the Full Style Loader."
+        )
+        self._btn_preview_styles.setStyleSheet(f"""
+            QToolButton {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 2px 18px 2px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QToolButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+            QToolButton::menu-button {{
+                border-left: 1px solid {colors['border']};
+                width: 15px;
+                border-top-right-radius: 4px;
+                border-bottom-right-radius: 4px;
+            }}
+        """)
+        styles_menu = QMenu(self._btn_preview_styles)
+        act_auto = styles_menu.addAction("Auto-Style All Layers (Ctrl+Shift+L)")
+        act_auto.triggered.connect(lambda: self._quick_auto_style_layers(reorder=False))
+        styles_menu.addSeparator()
+        act_full = styles_menu.addAction("Open Full Style Loader...")
+        act_full.triggered.connect(self._open_package_style_loader)
+        self._btn_preview_styles.setMenu(styles_menu)
+        self._btn_preview_styles.clicked.connect(lambda: self._quick_auto_style_layers(reorder=False))
+        hdr_row.addWidget(self._btn_preview_styles)
+
         btn_close = QPushButton("Close")
         btn_close.setCursor(Qt.PointingHandCursor)
         btn_close.setFixedHeight(24)
+        btn_close.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: {colors['surface_hover']};
+                color: {colors['title']};
+            }}
+        """)
         btn_close.clicked.connect(lambda: self._toggle_feature_preview(force_visible=False))
         hdr_row.addWidget(btn_close)
         layout.addLayout(hdr_row)
@@ -2024,6 +3064,7 @@ class CbmsmvDialog(QDialog):
         self._preview_hover_pt = None
         self._preview_last_target = None  # Tuple (source_layer, QgsFeature)
         self._preview_last_row_ctx = None  # Tuple (error_layer, table, row)
+        self._preview_has_focused_feature = False
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(60)
@@ -2146,13 +3187,191 @@ class CbmsmvDialog(QDialog):
                     self._btn_preview_move_point.setChecked(False)
         if not new_vis:
             self._hide_preview_snap_bubble()
+            self._preview_has_focused_feature = False
         if new_vis:
             self._refresh_preview_layer_combo()
             if hasattr(self, "_main_splitter"):
                 total_w = max(self._main_splitter.width(), 900)
                 self._main_splitter.setSizes([int(total_w * 0.65), int(total_w * 0.35)])
             if self._preview_last_target is not None:
-                self._update_feature_preview()
+                self._update_feature_preview(force_reset_zoom=True)
+            else:
+                self._load_initial_preview_canvas()
+
+    def _import_package_style_loader(self):
+        """Safely import package_style_loader module regardless of plugin package context."""
+        try:
+            from ...gmd_scripts import package_style_loader as psl
+            return psl
+        except (ImportError, ValueError):
+            pass
+        try:
+            from gmd_scripts import package_style_loader as psl
+            return psl
+        except ImportError:
+            pass
+        try:
+            import importlib.util
+            plugin_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            psl_path = os.path.join(plugin_root, "gmd_scripts", "package_style_loader.py")
+            if os.path.exists(psl_path):
+                spec = importlib.util.spec_from_file_location("package_style_loader", psl_path)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+        except Exception:
+            pass
+        return None
+
+    def _quick_auto_style_layers(self, reorder: bool = False) -> None:
+        """
+        1-click auto-style all loaded vector layers in the QGIS project using
+        package_style_loader's role detection and official QML styles, then refresh Map View.
+        """
+        psl = self._import_package_style_loader()
+        if psl is None:
+            if hasattr(self, "lbl_footer_status") and self.lbl_footer_status:
+                self.lbl_footer_status.setText("Could not load Package Style Loader module.")
+            return
+
+        proj = self.project if self.project else QgsProject.instance()
+        if not proj:
+            return
+
+        applied_names: List[str] = []
+        styled_layers: List[QgsMapLayer] = []
+        for lyr in proj.mapLayers().values():
+            if not isinstance(lyr, QgsVectorLayer) or not lyr.isValid() or not lyr.isSpatial():
+                continue
+            # Skip temporary validation output layers
+            if getattr(lyr, "providerType", lambda: "")() == "memory" and lyr.name().startswith("mv_2027_"):
+                continue
+            _role, suggested_qml = psl.detect_layer_role(lyr.name())
+            if suggested_qml and suggested_qml != "(None)":
+                if psl.apply_qml_to_layer(lyr, suggested_qml):
+                    applied_names.append(lyr.name())
+                    styled_layers.append(lyr)
+
+        # Optional layer-tree reordering (Building Points on top -> Boundaries below)
+        if reorder and styled_layers:
+            try:
+                from qgis.core import QgsLayerTreeGroup, QgsLayerTreeLayer
+                root = proj.layerTreeRoot()
+                parent_groups: Dict[str, Any] = {}
+                for lyr in styled_layers:
+                    node = root.findLayer(lyr.id())
+                    if node is not None:
+                        parent = node.parent()
+                        if isinstance(parent, QgsLayerTreeGroup):
+                            parent_groups[parent.name() or "__root__"] = parent
+                if not parent_groups:
+                    parent_groups["__root__"] = root
+                for grp in parent_groups.values():
+                    children = []
+                    for ch in grp.children():
+                        if isinstance(ch, QgsLayerTreeLayer) and ch.layer() is not None:
+                            l_obj = ch.layer()
+                            children.append((ch, psl.get_layer_tree_priority(l_obj.name()), l_obj.name().lower()))
+                    if len(children) > 1:
+                        children.sort(key=lambda x: (x[1], x[2]))
+                        for idx, (ch_node, _, _) in enumerate(children):
+                            cloned = ch_node.clone()
+                            grp.insertChildNode(idx, cloned)
+                            grp.removeChildNode(ch_node)
+            except Exception:
+                pass
+
+        # Refresh both Map View and main QGIS canvas
+        if self._preview_canvas is not None and is_valid_qobject(self._preview_canvas):
+            if reorder and self.iface and self.iface.mapCanvas():
+                try:
+                    self._preview_canvas.setLayers([l for l in self.iface.mapCanvas().layers() if l and l.isValid()])
+                except Exception:
+                    pass
+            self._preview_canvas.refresh()
+        if self.iface and self.iface.mapCanvas():
+            self.iface.mapCanvas().refresh()
+
+        cnt = len(applied_names)
+        if cnt > 0:
+            msg = f"Styled {cnt} layer(s)" + (" & reordered" if reorder else "")
+        else:
+            msg = "No matching layers found to auto-style."
+
+        if hasattr(self, "_lbl_preview_footer") and is_valid_qobject(self._lbl_preview_footer):
+            self._lbl_preview_footer.setText(msg)
+        if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+            self.lbl_footer_status.setText(msg)
+
+    def _open_package_style_loader(self) -> None:
+        """Launch the full Package Style Loader dialog for custom/manual QML overrides."""
+        psl = self._import_package_style_loader()
+        if psl is None:
+            QMessageBox.warning(self, "Style Loader", "Could not load package_style_loader.py.")
+            return
+        try:
+            self._psl_dialog = psl.show_package_style_loader_dialog(self.iface)
+        except Exception as exc:
+            QMessageBox.warning(self, "Style Loader", f"Failed to open Style Loader:\n{exc}")
+
+    def _load_initial_preview_canvas(self) -> None:
+        """Initialize the embedded Map View with current QGIS project layers and extent before any row is clicked."""
+        if not is_valid_qobject(self) or not hasattr(self, "_preview_panel") or not self._preview_panel.isVisible():
+            return
+        if self._preview_canvas is None or not is_valid_qobject(self._preview_canvas):
+            return
+
+        proj = self.project if self.project else QgsProject.instance()
+        live_layers: List[QgsMapLayer] = []
+        init_ext: Optional[QgsRectangle] = None
+        dest_crs = None
+
+        if self.iface and self.iface.mapCanvas():
+            main_c = self.iface.mapCanvas()
+            live_layers = [l for l in main_c.layers() if l and l.isValid()]
+            dest_crs = main_c.mapSettings().destinationCrs()
+            ext_cand = main_c.extent()
+            if ext_cand and not ext_cand.isEmpty():
+                init_ext = QgsRectangle(ext_cand)
+        else:
+            root = proj.layerTreeRoot() if proj else None
+            if root:
+                live_layers = [l for l in root.checkedLayers() if l and l.isValid()]
+            dest_crs = proj.crs() if (proj and proj.crs().isValid()) else None
+
+        if not dest_crs or not dest_crs.isValid():
+            dest_crs = QgsCoordinateReferenceSystem("EPSG:3857")
+
+        if init_ext is None or init_ext.isEmpty():
+            main_lyr = self._get_or_load_main_building_layer() if hasattr(self, "_get_or_load_main_building_layer") else None
+            if main_lyr and main_lyr.isValid() and not main_lyr.extent().isEmpty():
+                init_ext = QgsRectangle(main_lyr.extent())
+                if main_lyr not in live_layers:
+                    live_layers = [main_lyr] + live_layers
+
+        if not live_layers:
+            return
+
+        self._syncing_preview_extent = True
+        try:
+            self._preview_canvas.setDestinationCrs(dest_crs)
+            self._preview_canvas.setLayers(live_layers)
+            if init_ext is not None and not init_ext.isEmpty():
+                self._preview_canvas.setExtent(init_ext)
+            self._preview_canvas.setRenderFlag(True)
+            self._preview_canvas.refresh()
+        finally:
+            self._syncing_preview_extent = False
+
+    def _reset_preview_zoom(self) -> None:
+        """Snap Map View back to the default ~45 m close-up around the focused point (or initial extent)."""
+        if not is_valid_qobject(self):
+            return
+        if self._preview_last_target is not None:
+            self._update_feature_preview(force_reset_zoom=True)
+        else:
+            self._load_initial_preview_canvas()
 
     def _refresh_preview_layer_combo(self) -> None:
         """Populate the Map View 'Inspect Layer' dropdown with available spatial vector layers."""
@@ -2213,8 +3432,8 @@ class CbmsmvDialog(QDialog):
             if hasattr(self, "_preview_timer"):
                 self._preview_timer.start()
 
-    def _update_feature_preview(self) -> None:
-        """Render the live QGIS project layers (including basemap/satellite) zoomed to the selected feature."""
+    def _update_feature_preview(self, force_reset_zoom: bool = False) -> None:
+        """Render the live QGIS project layers (including basemap/satellite) with Smart Pan & Preserve Zoom."""
         if not is_valid_qobject(self) or not hasattr(self, "_preview_panel") or not self._preview_panel.isVisible():
             return
         if self._preview_canvas is None or not is_valid_qobject(self._preview_canvas):
@@ -2307,23 +3526,55 @@ class CbmsmvDialog(QDialog):
             self._preview_rb_selected.reset(QgsWkbTypes.PointGeometry)
             self._preview_rb_selected.setToGeometry(g_disp, None)
 
-        # Configure canvas CRS, layers, and zoom extent (~45m around point) — synced with main QGIS map canvas
+        # Configure canvas CRS, layers, and Smart Pan / Preserve Zoom extent
         self._syncing_preview_extent = True
         try:
-            self._preview_canvas.setDestinationCrs(dest_crs)
-            self._preview_canvas.setLayers(layers_for_canvas)
+            cur_crs = self._preview_canvas.mapSettings().destinationCrs()
+            crs_changed = (not cur_crs or not cur_crs.isValid() or cur_crs != dest_crs)
+            if crs_changed:
+                self._preview_canvas.setDestinationCrs(dest_crs)
+
+            cur_layer_ids = [l.id() for l in self._preview_canvas.layers() if l and l.isValid()]
+            new_layer_ids = [l.id() for l in layers_for_canvas if l and l.isValid()]
+            layers_changed = (cur_layer_ids != new_layer_ids)
+            if layers_changed:
+                self._preview_canvas.setLayers(layers_for_canvas)
 
             disp_bb = g_disp.boundingBox()
-            pad = 0.00045 if dest_crs.isGeographic() else 45.0
-            if disp_bb.width() < pad * 2 or disp_bb.height() < pad * 2:
-                cx, cy = disp_bb.center().x(), disp_bb.center().y()
-                zoom_rect = QgsRectangle(cx - pad, cy - pad, cx + pad, cy + pad)
-            else:
-                zoom_rect = disp_bb.buffered(max(disp_bb.width(), disp_bb.height()) * 0.25)
+            pt_disp = disp_bb.center()
+            current_ext = self._preview_canvas.extent()
+            has_valid_ext = bool(current_ext and not current_ext.isEmpty() and current_ext.width() > 0 and current_ext.height() > 0)
 
-            self._preview_canvas.setExtent(zoom_rect)
+            needs_refresh = crs_changed or layers_changed
+
+            if force_reset_zoom or (not self._preview_has_focused_feature) or (not has_valid_ext):
+                # First focus (or explicit Reset Zoom): zoom to default ~45m building view
+                pad = 0.00045 if dest_crs.isGeographic() else 45.0
+                if disp_bb.width() < pad * 2 or disp_bb.height() < pad * 2:
+                    cx, cy = pt_disp.x(), pt_disp.y()
+                    zoom_rect = QgsRectangle(cx - pad, cy - pad, cx + pad, cy + pad)
+                else:
+                    zoom_rect = disp_bb.buffered(max(disp_bb.width(), disp_bb.height()) * 0.25)
+                self._preview_canvas.setExtent(zoom_rect)
+                self._preview_has_focused_feature = True
+                needs_refresh = True
+            else:
+                # Smart Pan (Preserve Zoom): only re-center if point falls outside the inner 70% box
+                margin_x = current_ext.width() * 0.15
+                margin_y = current_ext.height() * 0.15
+                inner_rect = QgsRectangle(
+                    current_ext.xMinimum() + margin_x,
+                    current_ext.yMinimum() + margin_y,
+                    current_ext.xMaximum() - margin_x,
+                    current_ext.yMaximum() - margin_y,
+                )
+                if not inner_rect.contains(pt_disp):
+                    self._preview_canvas.setCenter(pt_disp)
+                    needs_refresh = True
+
             self._preview_canvas.setRenderFlag(True)
-            self._preview_canvas.refresh()
+            if needs_refresh:
+                self._preview_canvas.refresh()
         finally:
             self._syncing_preview_extent = False
 
@@ -2456,32 +3707,33 @@ class CbmsmvDialog(QDialog):
             finally:
                 source_layer.endEditCommand()
 
-            # 2. Update active results error_layer & table row cells if available
+            # 2. Update active results error_layer & table row cells (or Recenter table) if available
             row_ctx = getattr(self, "_preview_last_row_ctx", None)
             if row_ctx and len(row_ctx) == 3:
                 err_layer, tbl, row_i = row_ctx
-                if err_layer and err_layer.isValid() and is_valid_qobject(tbl) and 0 <= row_i < tbl.rowCount():
-                    chk_it = tbl.item(row_i, 0)
-                    err_fid = chk_it.data(Qt.UserRole + 3) if chk_it is not None else None
-                    if err_fid is not None:
-                        try:
-                            err_fid_int = int(err_fid)
-                            if not err_layer.isEditable():
-                                err_layer.startEditing()
-                            err_layer.beginEditCommand("Move Point")
+                if is_valid_qobject(tbl) and 0 <= row_i < tbl.rowCount():
+                    if err_layer and err_layer.isValid():
+                        chk_it = tbl.item(row_i, 0)
+                        err_fid = chk_it.data(Qt.UserRole + 3) if chk_it is not None else None
+                        if err_fid is not None:
                             try:
-                                if err_layer.isSpatial():
-                                    err_layer.changeGeometry(err_fid_int, new_geom)
-                                _set_coord_attrs(err_layer, err_fid_int)
-                            finally:
-                                err_layer.endEditCommand()
-                        except Exception:
-                            pass
+                                err_fid_int = int(err_fid)
+                                if not err_layer.isEditable():
+                                    err_layer.startEditing()
+                                err_layer.beginEditCommand("Move Point")
+                                try:
+                                    if err_layer.isSpatial():
+                                        err_layer.changeGeometry(err_fid_int, new_geom)
+                                    _set_coord_attrs(err_layer, err_fid_int)
+                                finally:
+                                    err_layer.endEditCommand()
+                            except Exception:
+                                pass
 
                     prev_pop = bool(tbl.property("is_populating"))
                     tbl.setProperty("is_populating", True)
                     try:
-                        for c_idx in range(1, max(1, tbl.columnCount() - 1)):
+                        for c_idx in range(1, tbl.columnCount()):
                             h_it = tbl.horizontalHeaderItem(c_idx)
                             c_low = h_it.text().strip().lower() if h_it else ""
                             cell = tbl.item(row_i, c_idx)
@@ -2495,6 +3747,14 @@ class CbmsmvDialog(QDialog):
                                 self._style_table_cell(cell, "modified")
                     finally:
                         tbl.setProperty("is_populating", prev_pop)
+
+                    if tbl is getattr(self, "_recenter_table", None):
+                        self._mark_recenter_row_state(row_i, "Moved")
+                        u_item = tbl.item(row_i, 2)
+                        u_str = u_item.text().strip() if u_item is not None else ""
+                        if not hasattr(self, "_recenter_moved_coords"):
+                            self._recenter_moved_coords = {}
+                        self._recenter_moved_coords[int(feat.id())] = (u_str, new_lon_str, new_lat_str)
         finally:
             self._suppress_dirty_ui_refresh = prev_suppress
 
@@ -6173,6 +7433,82 @@ class CbmsmvDialog(QDialog):
             getattr(self, "_update_save_discard_ui_state", lambda: None)()
             return False
 
+        # Special Option-2 Post-Save Prompt when saving from the Recenter Points page
+        is_recenter_page = hasattr(self, "main_stack") and self.main_stack.currentIndex() == 3
+        if is_recenter_page:
+            form2_path = self.file_form2.filePath().strip() if hasattr(self, "file_form2") else ""
+            has_form2 = bool(form2_path and os.path.exists(form2_path))
+            moved_snapshot = dict(getattr(self, "_recenter_moved_coords", {}) or {})
+            moved_cnt = len(moved_snapshot)
+
+            if has_form2:
+                msg_box = QMessageBox(self)
+                msg_box.setIcon(QMessageBox.Question)
+                msg_box.setWindowTitle("Save Recentered Points")
+                msg_box.setText(
+                    f"Save your GeoJSON building point changes to disk"
+                    + (f" ({moved_cnt:,} point(s) moved)" if moved_cnt > 0 else "")
+                    + "?\n\n"
+                    "You can run the coordinate mismatch check right after saving to review and sync your Form 2 CSV datafile."
+                )
+                btn_check = msg_box.addButton("Save && Run Mismatch Check", QMessageBox.AcceptRole)
+                btn_save_only = msg_box.addButton("Save Only", QMessageBox.ActionRole)
+                btn_cancel = msg_box.addButton(QMessageBox.Cancel)
+                msg_box.setDefaultButton(btn_check)
+
+                # Ensure custom button labels are never clipped by QMessageBox's internal grid sizing
+                for b, txt in (
+                    (btn_check, "Save & Run Mismatch Check"),
+                    (btn_save_only, "Save Only"),
+                    (btn_cancel, "Cancel"),
+                ):
+                    if b is not None:
+                        w = max(b.sizeHint().width(), b.fontMetrics().horizontalAdvance(txt) + 52)
+                        b.setMinimumWidth(w)
+
+                msg_box.exec_()
+
+                clicked = msg_box.clickedButton()
+                if clicked == btn_cancel or clicked is None:
+                    return False
+
+                ok = self._save_changes(target_val_id=None, skip_rerun=True)
+                if not ok:
+                    return False
+
+                if hasattr(self, "_recenter_moved_coords"):
+                    self._recenter_moved_coords.clear()
+
+                if clicked == btn_check:
+                    if hasattr(self, "_switch_to_results"):
+                        self._switch_to_results()
+                    self._rerun_validation_check(
+                        "mv_2027_hp_1a_1101_map_uuid__invalid",
+                        saved_msg="GeoJSON changes saved.",
+                        trigger_full_rerun_on_clean=False,
+                    )
+                    return True
+
+                # Save Only
+                if hasattr(self, "lbl_footer_status") and self.lbl_footer_status:
+                    self.lbl_footer_status.setText("GeoJSON changes saved.")
+                return True
+
+            # No Form 2 CSV configured — simple Save / Cancel without validation re-run
+            reply = QMessageBox.question(
+                self,
+                "Save Changes",
+                "Do you want to save your GeoJSON building point changes to disk?",
+                QMessageBox.Save | QMessageBox.Cancel,
+                QMessageBox.Save,
+            )
+            if reply == QMessageBox.Save:
+                ok = self._save_changes(target_val_id=None, skip_rerun=True)
+                if ok and hasattr(self, "_recenter_moved_coords"):
+                    self._recenter_moved_coords.clear()
+                return ok
+            return False
+
         reply = QMessageBox.question(
             self,
             "Save Changes",
@@ -7256,6 +8592,8 @@ class CbmsmvDialog(QDialog):
                     cur_tab.layout().activate()
             if hasattr(self, "_dialog_layout") and self._dialog_layout:
                 self._dialog_layout.activate()
+            if hasattr(self, "_update_top_bar_responsive_mode"):
+                self._update_top_bar_responsive_mode()
         except Exception:
             pass
 
@@ -8183,6 +9521,33 @@ class CbmsmvDialog(QDialog):
         layout.setContentsMargins(8, 8, 8, 4)
         layout.setSpacing(10)
 
+        # Small circular (i) button on bottom-left for Keyboard Shortcuts cheat sheet
+        self.btn_shortcuts = QPushButton("i")
+        self.btn_shortcuts.setObjectName("btnShortcuts")
+        self.btn_shortcuts.setFixedSize(22, 22)
+        self.btn_shortcuts.setCursor(Qt.PointingHandCursor)
+        self.btn_shortcuts.setToolTip("Keyboard Shortcuts (F1 or Ctrl+/)")
+        self.btn_shortcuts.setStyleSheet(f"""
+            QPushButton#btnShortcuts {{
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_secondary']};
+                border: 1px solid {colors['border']};
+                border-radius: 11px;
+                font-family: Georgia, serif;
+                font-style: italic;
+                font-weight: bold;
+                font-size: 12px;
+                padding: 0px;
+            }}
+            QPushButton#btnShortcuts:hover {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                border-color: {colors['accent_light_border']};
+            }}
+        """)
+        self.btn_shortcuts.clicked.connect(self._show_shortcuts_dialog)
+        layout.addWidget(self.btn_shortcuts)
+
         self.lbl_footer_status = QLabel("Ready")
         self.lbl_footer_status.setStyleSheet(f"color: {colors['text_secondary']}; font-size: 11px;")
         layout.addWidget(self.lbl_footer_status, stretch=1)
@@ -8350,33 +9715,27 @@ class CbmsmvDialog(QDialog):
                 background-color: transparent;
                 border: none;
             }}
-            #btnHeaderConfig {{
+            #topNavBar QToolButton {{
                 background-color: {colors['surface_elevated']};
                 color: {colors['title']};
                 font-weight: 600;
-                padding: 6px 14px;
+                padding: 5px 11px;
                 border-radius: 5px;
                 border: 1px solid {colors['border']};
                 font-size: 11px;
             }}
-            QPushButton#btnHeaderConfig:hover {{
+            #topNavBar QToolButton[compact="true"] {{
+                padding: 5px 7px;
+            }}
+            #topNavBar QToolButton:hover {{
                 background-color: {colors['surface_hover']};
                 color: {colors['accent']};
                 border: 1px solid {colors['border_focus']};
             }}
-            #btnDock {{
-                background-color: {colors['surface_elevated']};
-                color: {colors['title']};
-                font-weight: 600;
-                padding: 6px 14px;
-                border-radius: 5px;
-                border: 1px solid {colors['border']};
-                font-size: 11px;
-            }}
-            QPushButton#btnDock:hover {{
-                background-color: {colors['surface_hover']};
-                color: {colors['accent']};
-                border: 1px solid {colors['border_focus']};
+            #topNavBar QToolButton:checked {{
+                background-color: {colors['accent_light']};
+                color: {colors['accent_light_text']};
+                border: 1px solid {colors['accent_light_border']};
             }}
             QDockWidget {{
                 font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Roboto", "Helvetica Neue", sans-serif;

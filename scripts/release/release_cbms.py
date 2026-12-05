@@ -32,6 +32,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from datetime import date, datetime
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape_impl
@@ -62,11 +64,127 @@ def xml_escape(text: str) -> str:
     return xml_escape_impl(text, entities={"'": "&apos;", '"': "&quot;"})
 
 
+def _fetch_pr_title(owner: str, repo: str, pr_number: str, token: str) -> str:
+    """Best-effort fetch of a GitHub Pull Request title using stdlib urllib."""
+    if not token or not pr_number:
+        return ""
+    url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "gemma-cbms-release-bot",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return str(data.get("title") or "").strip()
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        logger.debug("Could not fetch PR #%s title from GitHub API: %s", pr_number, exc)
+        return ""
+
+
+def build_cbms_changelog(
+    preview_version: str,
+    revision: str,
+    branch: str,
+    source_owner: str,
+    source_repo: str,
+    github_token: str = "",
+    max_commits: int = 15,
+) -> tuple[str, list[str]]:
+    """
+    Build a human-readable CBMS release changelog describing the actual changes
+    (PR title + non-merge commits in the merge, or latest commit summary).
+    Returns (changelog_text, highlights_list).
+    """
+    commit_subject = ""
+    try:
+        res = subprocess.run(
+            ["git", "log", "-1", "--pretty=format:%s"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        commit_subject = res.stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pass
+
+    # Detect if HEAD is a merge commit (has a second parent HEAD^2)
+    is_merge = False
+    try:
+        m_res = subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", "HEAD^2"],
+            capture_output=True,
+            text=True,
+        )
+        is_merge = m_res.returncode == 0
+    except FileNotFoundError:
+        pass
+
+    pr_num = ""
+    pr_title = ""
+    if commit_subject:
+        pr_match = re.search(r"Merge pull request #(\d+)", commit_subject, flags=re.IGNORECASE)
+        if not pr_match:
+            pr_match = re.search(r"\(#(\d+)\)\s*$", commit_subject)
+        if pr_match:
+            pr_num = pr_match.group(1)
+            pr_title = _fetch_pr_title(source_owner, source_repo, pr_num, github_token)
+
+    highlights: list[str] = []
+    if is_merge:
+        try:
+            c_res = subprocess.run(
+                ["git", "log", "--no-merges", "--pretty=format:%s", "HEAD^1..HEAD^2"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            seen = set()
+            for line in c_res.stdout.splitlines():
+                cleaned = line.strip()
+                if not cleaned or cleaned.lower().startswith("merge "):
+                    continue
+                key = cleaned.lower()
+                if key not in seen:
+                    seen.add(key)
+                    highlights.append(cleaned)
+                    if len(highlights) >= max_commits:
+                        break
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            pass
+
+    if not highlights:
+        if commit_subject and not commit_subject.lower().startswith("merge pull request"):
+            highlights.append(commit_subject)
+        elif pr_title:
+            highlights.append(pr_title)
+        elif commit_subject:
+            highlights.append(commit_subject)
+        else:
+            highlights.append(f"Automated CBMS preview release ({revision})")
+
+    # Build header line
+    if pr_num and pr_title:
+        header = f"{preview_version} (PR #{pr_num}: {pr_title}):"
+    elif pr_num:
+        header = f"{preview_version} (PR #{pr_num} on {branch}):"
+    else:
+        header = f"{preview_version} ({branch}):"
+
+    lines = [header] + [f"- {item}" for item in highlights]
+    return "\n".join(lines), highlights
+
+
 def patch_cbms_staged_plugin(
     plugin_dir: Path,
     preview_version: str,
     revision: str,
     branch: str,
+    changelog_text: str = "",
 ) -> None:
     """Patch plugin files in the staged directory for side-by-side coexistence."""
     logger.info("Applying side-by-side patches to staged directory (%s)...", plugin_dir.name)
@@ -76,26 +194,26 @@ def patch_cbms_staged_plugin(
     if metadata_file.exists():
         content = read_metadata_raw(metadata_file)
 
-        # Get latest commit message for changelog
-        commit_msg = "Automated CBMS preview release"
-        try:
-            res = subprocess.run(
-                ["git", "log", "-1", "--pretty=format:%s"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            commit_msg = res.stdout.strip() or commit_msg
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            pass
-
         content = re.sub(r"^name=.*$", "name=GEMMA (CBMS Beta)", content, flags=re.MULTILINE)
         content = re.sub(r"^version=.*$", f"version={preview_version}", content, flags=re.MULTILINE)
         content = re.sub(r"^experimental=.*$", "experimental=True", content, flags=re.MULTILINE)
 
-        # Prepend preview changelog entry
-        preview_entry = f"{preview_version}: CBMS Preview build {revision} [{branch}] - {commit_msg}"
-        content = re.sub(r"^changelog=", f"changelog={preview_entry}\n    ", content, flags=re.MULTILINE)
+        # Format multi-line changelog with 4-space continuation indent for QGIS metadata.txt
+        if changelog_text.strip():
+            cl_lines = changelog_text.strip().splitlines()
+            formatted_entry = cl_lines[0]
+            if len(cl_lines) > 1:
+                formatted_entry += "\n" + "\n".join(f"    {ln}" for ln in cl_lines[1:])
+        else:
+            formatted_entry = f"{preview_version}: CBMS Preview build {revision} [{branch}]"
+
+        content = re.sub(
+            r"^changelog=",
+            lambda _m: f"changelog={formatted_entry}\n    ",
+            content,
+            count=1,
+            flags=re.MULTILINE,
+        )
 
         write_metadata_raw(metadata_file, content)
         logger.info("  ✓ metadata.txt patched: name='GEMMA (CBMS Beta)', version=%s", preview_version)
@@ -181,6 +299,7 @@ def build_cbms_plugin_zip(
     branch: str,
     output_name: str,
     source_dir: str = ".",
+    changelog_text: str = "",
 ) -> Path:
     """Stage and build the CBMS QGIS plugin ZIP with root folder gemma-cbmsbeta/."""
     source = Path(source_dir).resolve()
@@ -202,6 +321,7 @@ def build_cbms_plugin_zip(
             preview_version=preview_version,
             revision=revision,
             branch=branch,
+            changelog_text=changelog_text,
         )
 
         logger.info("Creating ZIP: %s", output_name)
@@ -219,6 +339,7 @@ def build_cbms_xml(
     source_owner: str,
     source_repo: str,
     branch: str,
+    changelog: str = "",
 ) -> str:
     """Build QGIS repository XML for the CBMS beta channel."""
     description = metadata.get("description", "GIS Extension for Map Management and Analysis")
@@ -238,6 +359,7 @@ def build_cbms_xml(
     <version>{version}</version>
     <description>{description}</description>
     <about>{about}</about>
+    <changelog>{changelog}</changelog>
     <author>{author}</author>
     <author_name>{author}</author_name>
     <qgis_minimum_version>{qgis_minimum_version}</qgis_minimum_version>
@@ -262,6 +384,7 @@ def build_cbms_xml(
         version=xml_escape(preview_version),
         description=xml_escape(cbms_description),
         about=xml_escape(cbms_about),
+        changelog=xml_escape(changelog),
         author=xml_escape(metadata.get("author", "Geospatial Management Division")),
         qgis_minimum_version=xml_escape(metadata.get("qgisMinimumVersion", "3.0")),
         homepage=f"https://github.com/{source_owner}/{source_repo}/tree/{branch}",
@@ -374,6 +497,17 @@ def run_cbms_pipeline(args: argparse.Namespace) -> None:
     set_github_output("preview_version", preview_version)
     set_github_output("tag_name", tag_name)
 
+    # Build descriptive CBMS release changelog (PR title + non-merge commits)
+    cbms_changelog, cbms_highlights = build_cbms_changelog(
+        preview_version=preview_version,
+        revision=revision,
+        branch=branch,
+        source_owner=source_owner,
+        source_repo=source_repo,
+        github_token=github_token,
+    )
+    logger.info("Generated CBMS changelog:\n%s", cbms_changelog)
+
     # ── Step 2: Build plugin ZIP ──────────────────────────────────────────
     logger.info("═══ Step 2: Build CBMS plugin ZIP (root: %s/) ═══", ROOT_FOLDER_NAME)
     zip_name = f"gemma-cbmsbeta-{revision}.zip"
@@ -382,6 +516,7 @@ def run_cbms_pipeline(args: argparse.Namespace) -> None:
         revision=revision,
         branch=branch,
         output_name=zip_name,
+        changelog_text=cbms_changelog,
     )
     set_github_output("zip_name", zip_name)
 
@@ -399,7 +534,7 @@ def run_cbms_pipeline(args: argparse.Namespace) -> None:
             repo=preview_repo,
             tag=tag_name,
             version=preview_version,
-            highlights=[],
+            highlights=cbms_highlights,
             zip_path=zip_path,
             token=github_token,
             prerelease=False,
@@ -427,6 +562,7 @@ def run_cbms_pipeline(args: argparse.Namespace) -> None:
         source_owner=source_owner,
         source_repo=source_repo,
         branch=branch,
+        changelog=cbms_changelog,
     )
 
     raw_repo_url = f"https://raw.githubusercontent.com/{preview_owner}/{preview_repo}/{preview_branch}/gemma-cbms.xml"
