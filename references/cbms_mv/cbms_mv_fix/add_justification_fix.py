@@ -411,7 +411,32 @@ def add_justification(
                 r = meta["row"]
                 cell = meta["cell"]
                 chk_item = meta["chk_item"]
-                new_remarks = _append_justification_to_remarks(meta["existing_txt"], val_id, reason)
+                m_fid = main_fid_by_row.get(r)
+
+                existing_txt = meta["existing_txt"]
+                if cell is None and not existing_txt:
+                    # Remarks column is hidden in table — read existing remarks from layer so we never wipe it
+                    if main_layer and main_layer.isValid() and main_field_idx != -1 and m_fid is not None:
+                        try:
+                            mf = main_layer.getFeature(m_fid)
+                            if mf and mf.isValid():
+                                rv = mf.attribute(main_field_idx)
+                                if rv is not None and rv != NULL and str(rv).strip().lower() not in ("", "null", "none"):
+                                    existing_txt = str(rv).strip()
+                        except Exception:
+                            pass
+                    if not existing_txt and layer and layer.isValid() and err_field_idx != -1 and meta["err_fid"] is not None:
+                        try:
+                            ef = layer.getFeature(meta["err_fid"])
+                            if ef and ef.isValid():
+                                rv = ef.attribute(err_field_idx)
+                                if rv is not None and rv != NULL and str(rv).strip().lower() not in ("", "null", "none"):
+                                    existing_txt = str(rv).strip()
+                        except Exception:
+                            pass
+
+                new_remarks = _append_justification_to_remarks(existing_txt, val_id, reason)
+                did_update = False
 
                 if cell is not None:
                     cell.setText(new_remarks)
@@ -420,18 +445,21 @@ def add_justification(
                         cell.setForeground(mod_fg_brush)
                     elif dialog and hasattr(dialog, "_style_table_cell"):
                         dialog._style_table_cell(cell, "modified")
+                    did_update = True
 
                 if err_can_edit and meta["err_fid"] is not None:
                     layer.changeAttributeValue(meta["err_fid"], err_field_idx, new_remarks)
+                    did_update = True
 
-                m_fid = main_fid_by_row.get(r)
                 if main_can_edit and m_fid is not None:
                     main_layer.changeAttributeValue(m_fid, main_field_idx, new_remarks)
+                    did_update = True
 
                 if chk_item is not None and hasattr(chk_item, "setCheckState"):
                     chk_item.setCheckState(unchecked_state)
 
-                updated_count += 1
+                if did_update:
+                    updated_count += 1
                 if (
                     dialog
                     and hasattr(dialog, "_update_process_progress")

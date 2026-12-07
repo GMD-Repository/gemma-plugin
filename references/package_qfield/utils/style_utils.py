@@ -59,6 +59,7 @@ def get_available_qml_display_names():
 _KEYWORD_ALIAS_MAP = {
     "barangay": ["bgy", "brgy", "barangay"],
     "ea": ["_ea", "ea2024"],
+    "form 2 geotagged points": ["_shapefile.geojson)", "_shapefile.geojson"],
     "building points": ["bldgpts", "bldg_points", "bldg_point", "bldg"],
     "landmark": ["landmark", "landmarks"],
     "road": ["road"],

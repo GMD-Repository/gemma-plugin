@@ -64,6 +64,7 @@ except (ImportError, ValueError):
                 "ref_province_lgu",
                 "ref_province_psa",
                 "ref_mbi_cases",
+                "Form 2 Geotagged Points",
                 "1. Base Layer Building Points",
                 "5. Base Layer Barangay",
                 "4. Base Layer EA",
@@ -86,6 +87,11 @@ except (ImportError, ValueError):
 # Role and Style Auto-Detection Rules for Boundary Updating
 # -----------------------------------------------------------------------------
 ROLE_DEFINITIONS: List[Tuple[str, List[str], str]] = [
+    (
+        "Form 2 Building Points",
+        ["_shapefile.geojson)", "_shapefile.geojson"],
+        "Form 2 Geotagged Points",
+    ),
     (
         "LGU Boundary",
         ["_lgu", "ref_province_lgu", "province_lgu", "lgu"],
@@ -183,12 +189,12 @@ def get_layer_tree_priority(layer_name: str) -> int:
     Returns an integer priority for ordering in the QGIS Layer Tree.
     Lower number = higher in the tree (drawn on top):
       0: Building Points (*_bldg_point, bldg_points, etc.)
-      1: MBI Cases (*_mbi_cases, mbi_cases, etc.)
-      2: PSA Boundary (*_psa, province_psa, etc.)
-      3: LGU Boundary (*_lgu, province_lgu, etc.)
-      4: Barangay Boundary (*_bgy, etc.)
-      5: Enumeration Area (*_ea, etc.)
-      6: Other linear/polygon features
+      1: Form 2 Building Points (*_shapefile.geojson)
+      2: MBI Cases (*_mbi_cases, mbi_cases, etc.)
+      3: PSA Boundary (*_psa, province_psa, etc.)
+      4: LGU Boundary (*_lgu, province_lgu, etc.)
+      5: Barangay Boundary (*_bgy, etc.)
+      6: Enumeration Area (*_ea, etc.)
       10: Background / other layers
     """
     name_lower = layer_name.lower().strip()
@@ -197,23 +203,27 @@ def get_layer_tree_priority(layer_name: str) -> int:
     if any(k in name_lower for k in ("bldg_point", "bldg_points", "bldgpts", "building points", "building_points")):
         return 0
 
-    # 2. MBI Cases (Second)
-    if any(k in name_lower for k in ("mbi_cases", "ref_mbi", "mbi")):
+    # 2. Form 2 Building Points
+    if "_shapefile.geojson" in name_lower:
         return 1
 
-    # 3. PSA Boundary
-    if any(k in name_lower for k in ("_psa", "ref_province_psa", "province_psa", "psa")):
+    # 3. MBI Cases
+    if any(k in name_lower for k in ("mbi_cases", "ref_mbi", "mbi")):
         return 2
 
-    # 4. LGU Boundary
-    if any(k in name_lower for k in ("_lgu", "ref_province_lgu", "province_lgu", "lgu")):
+    # 4. PSA Boundary
+    if any(k in name_lower for k in ("_psa", "ref_province_psa", "province_psa", "psa")):
         return 3
 
-    # 5. Other standard boundary layers
-    if any(k in name_lower for k in ("_bgy", "brgy", "barangay")):
+    # 5. LGU Boundary
+    if any(k in name_lower for k in ("_lgu", "ref_province_lgu", "province_lgu", "lgu")):
         return 4
-    if any(k in name_lower for k in ("_ea", "ea2024", "ea2026")):
+
+    # 6. Other standard boundary layers
+    if any(k in name_lower for k in ("_bgy", "brgy", "barangay")):
         return 5
+    if any(k in name_lower for k in ("_ea", "ea2024", "ea2026")):
+        return 6
 
     return 10
 
@@ -677,7 +687,7 @@ class PackageStyleLoaderDialog(QDialog):
                 role_item.setForeground(QColor("#0D9488"))
             elif detected_role == "MBI Cases":
                 role_item.setForeground(QColor("#D97706"))
-            elif detected_role == "Building Points":
+            elif detected_role in ("Building Points", "Form 2 Building Points"):
                 role_item.setForeground(QColor("#DC2626"))
             elif detected_role == "Barangay Boundary":
                 role_item.setForeground(QColor("#7C3AED"))
