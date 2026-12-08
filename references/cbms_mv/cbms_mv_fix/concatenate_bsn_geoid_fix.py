@@ -188,7 +188,11 @@ def _compute_bsn_geoid_from_dict(attrs: Dict[str, Any]) -> str:
     """Compute BSN geoid from dictionary of attributes (case-insensitive keys)."""
     if not attrs:
         return ""
-    a_lower = {str(k).strip().lower(): str(v).strip() for k, v in attrs.items() if v is not None and v != NULL}
+    a_lower = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in attrs.items()
+        if v is not None and v != NULL and str(v).strip().lower() not in ("", "null", "none", "nan")
+    }
 
     # Priority 1: sf_ea_geocode + sf_bsn
     sf_ea = a_lower.get("sf_ea_geocode")
@@ -758,7 +762,7 @@ def _run_fix_bsn_geoid(
     if feedback:
         feedback.pushInfo(f"Calculated and assigned BSN GEOID for {fixed_count} feature(s).")
 
-    selected_count = len(target_rows or target_fids or target_uuids or [])
+    selected_count = len(target_rows or rows_to_process or target_fids or target_uuids or [])
     null_warning_msg = (
         _build_null_bsn_geoid_message(null_records, selected_count=selected_count)
         if (null_records or fixed_count == 0)

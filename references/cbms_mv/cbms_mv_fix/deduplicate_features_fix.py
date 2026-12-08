@@ -143,26 +143,29 @@ def _normalize_attr_col_key(col_name: str) -> str:
 
 def _load_ref_bldg_points(
     dialog: Optional[Any] = None, **kwargs
-) -> List[Tuple[str, Optional[float], Optional[float]]]:
+) -> Dict[str, List[Tuple[Optional[float], Optional[float]]]]:
     """
-    Load Reference Points (*_bldg_point in .gpkg) as a list of (ref_uuid_lower, rx, ry).
+    Load Reference Points (*_bldg_point in .gpkg) indexed by ref_uuid_lower -> [(rx, ry), ...].
     Reuses dialog._cached_ref_bldg_index when available.
     """
-    ref_points: List[Tuple[str, Optional[float], Optional[float]]] = []
+    ref_points: Dict[str, List[Tuple[Optional[float], Optional[float]]]] = {}
     try:
-        ref_layer = _load_reference_bldg_layer(dialog, **kwargs)
+        ref_layer = _load_reference_bldg_layer(dialog, kwargs)
         if not ref_layer or not hasattr(ref_layer, "isValid") or not ref_layer.isValid():
             return ref_points
 
         ref_cache_key = ref_layer.source() if hasattr(ref_layer, "source") else id(ref_layer)
         cached_idx = getattr(dialog, "_cached_ref_bldg_index", None) if dialog is not None else None
-        if isinstance(cached_idx, tuple) and len(cached_idx) == 5 and cached_idx[0] == ref_cache_key:
-            for item in cached_idx[3]:
-                if len(item) >= 4:
-                    _, rx, ry, r_u = item[0], item[1], item[2], item[3]
-                    if r_u:
-                        ref_points.append((str(r_u).strip().lower(), rx, ry))
-            return ref_points
+        if isinstance(cached_idx, tuple) and len(cached_idx) >= 4:
+            ck0 = cached_idx[0]
+            ck_match = (ck0[0] == ref_cache_key) if isinstance(ck0, tuple) and len(ck0) >= 1 else (ck0 == ref_cache_key)
+            if ck_match:
+                for item in cached_idx[3]:
+                    if len(item) >= 4:
+                        _, rx, ry, r_u = item[0], item[1], item[2], item[3]
+                        if r_u:
+                            ref_points.setdefault(str(r_u).strip().lower(), []).append((rx, ry))
+                return ref_points
 
         ref_fnames = ref_layer.fields().names()
         ref_lmap = {fn.lower(): fn for fn in ref_fnames}
@@ -183,7 +186,7 @@ def _load_ref_bldg_points(
                     break
             if r_uuid:
                 rx, ry = _extract_feature_xy(r_feat)
-                ref_points.append((r_uuid, rx, ry))
+                ref_points.setdefault(r_uuid, []).append((rx, ry))
     except Exception:
         pass
     return ref_points
@@ -193,11 +196,11 @@ def _matches_reference_bldg_point(
     uuid_val: Optional[str],
     lon_val: Any,
     lat_val: Any,
-    ref_points: Optional[List[Tuple[str, Optional[float], Optional[float]]]] = None,
+    ref_points: Optional[Dict[str, List[Tuple[Optional[float], Optional[float]]]]] = None,
 ) -> int:
     """
     Return 1 if BOTH map_uuid AND coordinates (5 digits after the dot) match a
-    Reference Point in *_bldg_point (.gpkg), else 0.
+    Reference Point in *_bldg_point (.gpkg), else 0. O(1) lookup via UUID dict.
     """
     if not ref_points or not _has_meaningful_val(uuid_val):
         return 0
@@ -208,12 +211,11 @@ def _matches_reference_bldg_point(
         return 0
 
     u_low = str(uuid_val).strip().lower()
-    for r_u, rx, ry in ref_points:
-        if (
-            r_u == u_low
-            and _same_5_digits_after_dot(rx, lon_f)
-            and _same_5_digits_after_dot(ry, lat_f)
-        ):
+    candidates = ref_points.get(u_low) if isinstance(ref_points, dict) else None
+    if not candidates:
+        return 0
+    for rx, ry in candidates:
+        if _same_5_digits_after_dot(rx, lon_f) and _same_5_digits_after_dot(ry, lat_f):
             return 1
     return 0
 
@@ -414,9 +416,11 @@ def deduplicate_features(
     if not is_valid_qobject(dialog) or not is_valid_qobject(table):
         return {"success": False, "fixed_count": 0, "message": "Dialog or table is not valid."}
 
-    # Determine which rows to process
+    # Determine which rows to process (skip hidden / filtered-out rows)
     checked_rows = []
     for r in range(table.rowCount()):
+        if hasattr(table, "isRowHidden") and table.isRowHidden(r):
+            continue
         item0 = table.item(r, 0)
         if item0 and item0.checkState() == Qt.Checked:
             checked_rows.append(r)
@@ -424,7 +428,10 @@ def deduplicate_features(
     if checked_rows and not process_all:
         candidate_rows = checked_rows
     else:
-        candidate_rows = list(range(table.rowCount()))
+        candidate_rows = [
+            r for r in range(table.rowCount())
+            if not (hasattr(table, "isRowHidden") and table.isRowHidden(r))
+        ]
 
     # Disregard all rows that are already marked deleted (is_deleted = true / status = 'deleted')
     rows_to_process = [
@@ -774,40 +781,72 @@ def deduplicate_features(
     ref_points = _load_ref_bldg_points(dialog, **kwargs)
     deleted_count = 0
     updated_values = {}
+    if hasattr(dialog, "_start_process_progress") and total_to_delete > 0:
+        dialog._start_process_progress(
+            f"Removing {total_to_delete:,} duplicate record(s)...",
+            initial=0,
+            total_items=total_to_delete,
+        )
 
-    for r_list in dup_groups:
-        # Sort duplicate rows by:
-        # 1. Match in Reference Points (*_bldg_point in .gpkg) on map_uuid + coordinates (5 digits after dot)
-        # 2. Feature completeness in the other columns of the active layer (.geojson)
-        # 3. Total filled columns & row index tie-breaker
-        def _row_completeness_key(r_idx: int) -> Tuple[int, int, int, int]:
-            it0 = table.item(r_idx, 0)
-            s_f = it0.data(Qt.UserRole) if it0 else None
-            e_f = it0.data(Qt.UserRole + 3) if it0 else None
-            sf_f = it0.data(Qt.UserRole + 6) if it0 else None
-            m_feat = _resolve_feature_by_fid(main_layer, [sf_f, s_f]) if main_layer else None
-            l_feat = _resolve_feature_by_fid(layer, [e_f, s_f, sf_f]) if layer else None
-            csig = row_coord_sigs.get(r_idx, ("", "", "", "", ""))
-            ref_match = _matches_reference_bldg_point(csig[0], csig[2], csig[3], ref_points)
-            return _compute_feature_completeness_score(
-                main_feat=m_feat,
-                layer_feat=l_feat,
-                table=table,
-                row_idx=r_idx,
-                tie_breaker=r_idx,
-                ref_match=ref_match,
-            )
+    # Wrap ALL groups in a single table/signal/edit lock so row indices NEVER shift mid-loop
+    was_sorting = table.isSortingEnabled() if hasattr(table, "isSortingEnabled") else False
+    if was_sorting:
+        table.setSortingEnabled(False)
+    was_blocked = table.blockSignals(True) if hasattr(table, "blockSignals") else False
+    if hasattr(table, "setUpdatesEnabled"):
+        table.setUpdatesEnabled(False)
+    if hasattr(table, "setProperty"):
+        table.setProperty("is_populating", True)
+    prev_suppress_dirty = getattr(dialog, "_suppress_dirty_ui_refresh", False)
+    if dialog is not None:
+        dialog._suppress_dirty_ui_refresh = True
 
-        sorted_r_list = sorted(r_list, key=_row_completeness_key, reverse=True)
-        retained_sf_fid = _get_row_distinct_sf_fid(sorted_r_list[0])
-        # Retain sorted_r_list[0] and mark sorted_r_list[1:] as deleted
-        was_sorting = table.isSortingEnabled() if hasattr(table, "isSortingEnabled") else False
-        if was_sorting:
-            table.setSortingEnabled(False)
-        was_blocked = table.blockSignals(True) if hasattr(table, "blockSignals") else False
-        if hasattr(table, "setProperty"):
-            table.setProperty("is_populating", True)
+    main_edit_started = False
+    err_edit_started = False
+    prev_main_blocked = False
+    prev_err_blocked = False
+    if main_layer and main_layer.isValid() and main_layer.isEditable():
         try:
+            prev_main_blocked = main_layer.blockSignals(True)
+            main_layer.beginEditCommand("Delete Duplicate Features")
+            main_edit_started = True
+        except Exception:
+            pass
+    if layer and layer.isValid() and layer is not main_layer and layer.isEditable():
+        try:
+            prev_err_blocked = layer.blockSignals(True)
+            layer.beginEditCommand("Delete Duplicate Features")
+            err_edit_started = True
+        except Exception:
+            pass
+
+    try:
+        for r_list in dup_groups:
+            # Sort duplicate rows by:
+            # 1. Match in Reference Points (*_bldg_point in .gpkg) on map_uuid + coordinates (5 digits after dot)
+            # 2. Feature completeness in the other columns of the active layer (.geojson)
+            # 3. Total filled columns & row index tie-breaker
+            def _row_completeness_key(r_idx: int) -> Tuple[int, int, int, int]:
+                it0 = table.item(r_idx, 0)
+                s_f = it0.data(Qt.UserRole) if it0 else None
+                e_f = it0.data(Qt.UserRole + 3) if it0 else None
+                sf_f = it0.data(Qt.UserRole + 6) if it0 else None
+                m_feat = _resolve_feature_by_fid(main_layer, [sf_f, s_f]) if main_layer else None
+                l_feat = _resolve_feature_by_fid(layer, [e_f, s_f, sf_f]) if layer else None
+                csig = row_coord_sigs.get(r_idx, ("", "", "", "", ""))
+                ref_match = _matches_reference_bldg_point(csig[0], csig[2], csig[3], ref_points)
+                return _compute_feature_completeness_score(
+                    main_feat=m_feat,
+                    layer_feat=l_feat,
+                    table=table,
+                    row_idx=r_idx,
+                    tie_breaker=r_idx,
+                    ref_match=ref_match,
+                )
+
+            sorted_r_list = sorted(r_list, key=_row_completeness_key, reverse=True)
+            retained_sf_fid = _get_row_distinct_sf_fid(sorted_r_list[0])
+            # Retain sorted_r_list[0] and mark sorted_r_list[1:] as deleted
             for r in sorted_r_list[1:]:
                 if _get_row_distinct_sf_fid(r) == retained_sf_fid:
                     continue
@@ -847,6 +886,10 @@ def deduplicate_features(
                 item0.setCheckState(Qt.Unchecked)
                 if was_marked is True:
                     deleted_count += 1
+                    if hasattr(dialog, "_update_process_progress") and (
+                        deleted_count % max(1, total_to_delete // 20) == 0 or deleted_count == total_to_delete
+                    ):
+                        dialog._update_process_progress(deleted_count, total_items=total_to_delete)
                     del_payload = {"is_deleted": True, "sf_is_deleted": True}
                     updated_values[best_f or r] = del_payload
                     if best_u:
@@ -855,13 +898,35 @@ def deduplicate_features(
                     if ukey:
                         updated_values[ukey] = del_payload
                         updated_values[ukey.lower()] = del_payload
-        finally:
-            if was_sorting and hasattr(table, "setSortingEnabled"):
-                table.setSortingEnabled(True)
-            if hasattr(table, "blockSignals"):
-                table.blockSignals(was_blocked)
-            if hasattr(table, "setProperty"):
-                table.setProperty("is_populating", False)
+    finally:
+        if main_edit_started and main_layer and main_layer.isValid():
+            try:
+                main_layer.endEditCommand()
+            except Exception:
+                pass
+            try:
+                main_layer.blockSignals(prev_main_blocked)
+            except Exception:
+                pass
+        if err_edit_started and layer and layer.isValid():
+            try:
+                layer.endEditCommand()
+            except Exception:
+                pass
+            try:
+                layer.blockSignals(prev_err_blocked)
+            except Exception:
+                pass
+        if dialog is not None:
+            dialog._suppress_dirty_ui_refresh = prev_suppress_dirty
+        if was_sorting and hasattr(table, "setSortingEnabled"):
+            table.setSortingEnabled(True)
+        if hasattr(table, "blockSignals"):
+            table.blockSignals(was_blocked)
+        if hasattr(table, "setUpdatesEnabled"):
+            table.setUpdatesEnabled(True)
+        if hasattr(table, "setProperty"):
+            table.setProperty("is_populating", False)
 
     if deleted_count > 0 and hasattr(dialog, "_mark_unsaved_table_edit"):
         dialog._mark_unsaved_table_edit()

@@ -148,14 +148,27 @@ def _run_fix_copy_geometry_to_coordinates(
             if item0 and item0.checkState() == Qt.Checked:
                 rows_to_process.append(r)
 
+    _xform_cache: Dict[str, Any] = {}
+
+    def _get_wgs84_xform(src_crs: Any) -> Optional[Any]:
+        if not src_crs or not hasattr(src_crs, "isValid") or not src_crs.isValid() or src_crs == wgs84:
+            return None
+        key = src_crs.authid() if hasattr(src_crs, "authid") else str(src_crs)
+        if key not in _xform_cache:
+            try:
+                _xform_cache[key] = QgsCoordinateTransform(src_crs, wgs84, QgsProject.instance())
+            except Exception:
+                _xform_cache[key] = None
+        return _xform_cache[key]
+
     def _extract_lon_lat_from_feat(feat_obj: Any, lyr_obj: Any) -> Optional[tuple]:
         geom = feat_obj.geometry() if (feat_obj and feat_obj.hasGeometry() and not feat_obj.geometry().isEmpty()) else None
         source_crs = lyr_obj.crs() if (lyr_obj and hasattr(lyr_obj, "crs")) else None
         if not geom or geom.isEmpty():
             return None
-        if source_crs and hasattr(source_crs, "isValid") and source_crs.isValid() and source_crs != wgs84:
+        xform = _get_wgs84_xform(source_crs)
+        if xform is not None:
             try:
-                xform = QgsCoordinateTransform(source_crs, wgs84, QgsProject.instance())
                 geom = QgsGeometry(geom)
                 geom.transform(xform)
             except Exception:
@@ -177,27 +190,7 @@ def _run_fix_copy_geometry_to_coordinates(
                 pass
         if not pt:
             return None
-        lon_val = None
-        lat_val = None
-        try:
-            exp_x = QgsExpression("$x")
-            exp_y = QgsExpression("$y")
-            ctx = QgsExpressionContext()
-            if hasattr(QgsExpressionContextUtils, "globalProjectLayerScopes") and lyr_obj is not None:
-                ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(lyr_obj))
-            ctx.setFeature(feat_obj)
-            res_x = exp_x.evaluate(ctx)
-            res_y = exp_y.evaluate(ctx)
-            if res_x is not None and res_x != NULL and not str(res_x).startswith(("<", "Mock")):
-                lon_val = float(res_x)
-            if res_y is not None and res_y != NULL and not str(res_y).startswith(("<", "Mock")):
-                lat_val = float(res_y)
-        except Exception:
-            pass
-        if lon_val is None or lat_val is None:
-            lon_val = pt.x()
-            lat_val = pt.y()
-        return lon_val, lat_val
+        return float(pt.x()), float(pt.y())
 
     # Branch A: Row-Driven Table Iteration (1-to-1 with selected UI rows)
     if table and hasattr(table, "rowCount") and rows_to_process:
@@ -481,12 +474,12 @@ def _run_fix_copy_geometry_to_coordinates(
             skipped_no_geom += 1
             continue
 
-        # Coordinate transformation to EPSG:4326 if needed
-        if source_crs and hasattr(source_crs, "isValid") and source_crs.isValid() and source_crs != wgs84:
+        # Coordinate transformation to EPSG:4326 if needed (cached)
+        xform_b = _get_wgs84_xform(source_crs)
+        if xform_b is not None:
             try:
-                xform = QgsCoordinateTransform(source_crs, wgs84, QgsProject.instance())
                 geom = QgsGeometry(geom)
-                geom.transform(xform)
+                geom.transform(xform_b)
             except Exception:
                 pass
 
@@ -510,28 +503,8 @@ def _run_fix_copy_geometry_to_coordinates(
             skipped_no_geom += 1
             continue
 
-        # Use original values of $x and $y
-        lon_val = None
-        lat_val = None
-        try:
-            exp_x = QgsExpression("$x")
-            exp_y = QgsExpression("$y")
-            ctx = QgsExpressionContext()
-            if hasattr(QgsExpressionContextUtils, "globalProjectLayerScopes"):
-                ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(active_layer))
-            ctx.setFeature(feat)
-            res_x = exp_x.evaluate(ctx)
-            res_y = exp_y.evaluate(ctx)
-            if res_x is not None and res_x != NULL and not str(res_x).startswith(("<", "Mock")):
-                lon_val = float(res_x)
-            if res_y is not None and res_y != NULL and not str(res_y).startswith(("<", "Mock")):
-                lat_val = float(res_y)
-        except Exception:
-            pass
-
-        if lon_val is None or lat_val is None:
-            lon_val = pt.x()
-            lat_val = pt.y()
+        lon_val = float(pt.x())
+        lat_val = float(pt.y())
 
         lon_str = str(lon_val)
         lat_str = str(lat_val)
