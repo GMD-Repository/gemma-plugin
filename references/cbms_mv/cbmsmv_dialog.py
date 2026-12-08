@@ -25,6 +25,7 @@ from qgis.core import (
     NULL,
     QgsProject,
     QgsVectorLayer,
+    QgsRasterLayer,
     QgsMapLayer,
     QgsApplication,
     QgsMessageLog,
@@ -109,8 +110,11 @@ SETTINGS_KEY_FORM2 = "gemma/cbmsmv/form2_csv_path"
 SETTINGS_KEY_FORM2_LEGACY = "gemma/cbmsmv/form2_json_path"
 SETTINGS_KEY_POINTS = "gemma/cbmsmv/points_geojson_path"
 SETTINGS_KEY_BASE = "gemma/cbmsmv/base_gpkg_path"
+SETTINGS_KEY_SATELLITE = "gemma/cbmsmv/satellite_gpkg_path"
+SETTINGS_KEY_USE_GOOGLE_SAT = "gemma/cbmsmv/use_google_satellite"
 SETTINGS_KEY_LOAD_INPUTS = "gemma/cbmsmv/load_inputs_in_layers"
 SETTINGS_KEY_SELECTED_RULES = "gemma/cbmsmv/selected_rules"
+GOOGLE_SATELLITE_XYZ_URI = "type=xyz&url=https://mt1.google.com/vt/lyrs%3Ds%26x%3D{x}%26y%3D{y}%26z%3D{z}&zmax=20&zmin=0"
 
 try:
     from ...gmd_scripts.gmdhelpers import load_cbms_json_to_layer, load_cbms_csv_to_layer
@@ -7746,6 +7750,7 @@ class CbmsmvDialog(QDialog):
         form2_path = self.file_form2.filePath().strip()
         points_path = self.file_points.filePath().strip()
         base_path = self.file_base.filePath().strip()
+        satellite_path = self.file_satellite.filePath().strip() if hasattr(self, "file_satellite") else ""
 
         if not form2_path or not os.path.exists(form2_path):
             self.lbl_footer_status.setText(f"{saved_msg} (Could not re-check: Form 2 file is missing)")
@@ -8822,16 +8827,43 @@ class CbmsmvDialog(QDialog):
         grid_sources.addWidget(self.file_base, 2, 1)
         grid_sources.addWidget(self.lbl_status_base, 2, 2)
 
+        # 4. Satellite Image (pppmm_img.gpkg) — optional local raster GeoPackage
+        lbl_sat = QLabel("Satellite Image (pppmm_img.gpkg):")
+        lbl_sat.setStyleSheet(f"font-weight: bold; color: {colors['title']};")
+        self.file_satellite = QgsFileWidget()
+        self.file_satellite.setDialogTitle("Select Satellite Image (pppmm_img.gpkg)")
+        self.file_satellite.setFilter("GeoPackage Imagery (*.gpkg);;GeoTIFF / MBTiles (*.tif *.tiff *.mbtiles);;All Files (*.*)")
+        self.file_satellite.setStorageMode(QgsFileWidget.GetFile)
+        self.file_satellite.fileChanged.connect(self._on_inputs_changed)
+
+        self.lbl_status_satellite = QLabel("")
+        self.lbl_status_satellite.setFixedWidth(24)
+        self.lbl_status_satellite.setAlignment(Qt.AlignCenter)
+
+        grid_sources.addWidget(lbl_sat, 3, 0)
+        grid_sources.addWidget(self.file_satellite, 3, 1)
+        grid_sources.addWidget(self.lbl_status_satellite, 3, 2)
+
+        # Optional online Google Satellite XYZ fallback checkbox
+        self.chk_use_google_sat = QCheckBox("Use online Google Satellite")
+        self.chk_use_google_sat.setChecked(False)
+        self.chk_use_google_sat.setToolTip(
+            "If checked and no local Satellite Image (pppmm_img.gpkg) is provided, "
+            "loads online Google Satellite (XYZ) at the bottom of the QGIS Layers Panel."
+        )
+        self.chk_use_google_sat.stateChanged.connect(self._on_inputs_changed)
+        grid_sources.addWidget(self.chk_use_google_sat, 4, 1, 1, 2)
+
         # Single option for loading primary input data sources into QGIS Layers Panel
         self.chk_load_inputs_canvas = QCheckBox("Load primary input data sources into QGIS Layers Panel")
         self.chk_load_inputs_canvas.setToolTip(
             "If checked, automatically loads Form 2 CSV/table, Geotagged Building Points, "
-            "and all sublayers in Base Layers GPKG into QGIS Layers Panel during validation."
+            "Base Layers GPKG, and Satellite Image (or online Google Satellite) into QGIS Layers Panel during validation."
         )
         self.chk_load_inputs_canvas.clicked.connect(self._on_user_toggled_load_inputs)
         self.chk_load_inputs_canvas.stateChanged.connect(self._on_inputs_changed)
         self._update_load_inputs_default()
-        grid_sources.addWidget(self.chk_load_inputs_canvas, 3, 0, 1, 3)
+        grid_sources.addWidget(self.chk_load_inputs_canvas, 5, 0, 1, 3)
 
         container_layout.addWidget(grp_sources)
 
@@ -8908,11 +8940,15 @@ class CbmsmvDialog(QDialog):
         form2 = self.file_form2.filePath().strip()
         points = self.file_points.filePath().strip()
         base = self.file_base.filePath().strip()
+        satellite = self.file_satellite.filePath().strip() if hasattr(self, "file_satellite") else ""
 
         # Persist paths and load options
         self.settings.setValue(SETTINGS_KEY_FORM2, form2)
         self.settings.setValue(SETTINGS_KEY_POINTS, points)
         self.settings.setValue(SETTINGS_KEY_BASE, base)
+        self.settings.setValue(SETTINGS_KEY_SATELLITE, satellite)
+        if hasattr(self, "chk_use_google_sat"):
+            self.settings.setValue(SETTINGS_KEY_USE_GOOGLE_SAT, self.chk_use_google_sat.isChecked())
         if hasattr(self, "chk_load_inputs_canvas"):
             self.settings.setValue(SETTINGS_KEY_LOAD_INPUTS, self.chk_load_inputs_canvas.isChecked())
 
@@ -8970,6 +9006,15 @@ class CbmsmvDialog(QDialog):
                 base,
                 "Base Layers GeoPackage exists",
                 "Base Layers GeoPackage not found",
+                is_optional=True,
+            )
+
+        if hasattr(self, "lbl_status_satellite"):
+            _update_file_status(
+                self.lbl_status_satellite,
+                satellite,
+                "Local Satellite Image file exists",
+                "Local Satellite Image file not found",
                 is_optional=True,
             )
 
@@ -9036,6 +9081,8 @@ class CbmsmvDialog(QDialog):
         saved_form2 = self.settings.value(SETTINGS_KEY_FORM2, "", type=str) or self.settings.value(SETTINGS_KEY_FORM2_LEGACY, "", type=str)
         saved_points = self.settings.value(SETTINGS_KEY_POINTS, "", type=str)
         saved_base = self.settings.value(SETTINGS_KEY_BASE, "", type=str)
+        saved_sat = self.settings.value(SETTINGS_KEY_SATELLITE, "", type=str)
+        saved_use_google = self.settings.value(SETTINGS_KEY_USE_GOOGLE_SAT, False, type=bool)
 
         if saved_form2:
             self.file_form2.setFilePath(saved_form2)
@@ -9043,6 +9090,10 @@ class CbmsmvDialog(QDialog):
             self.file_points.setFilePath(saved_points)
         if saved_base:
             self.file_base.setFilePath(saved_base)
+        if saved_sat and hasattr(self, "file_satellite"):
+            self.file_satellite.setFilePath(saved_sat)
+        if hasattr(self, "chk_use_google_sat"):
+            self.chk_use_google_sat.setChecked(bool(saved_use_google))
 
         if hasattr(self, "chk_load_inputs_canvas"):
             self._update_load_inputs_default()
@@ -10061,6 +10112,10 @@ class CbmsmvDialog(QDialog):
         self.file_form2.setFilePath("")
         self.file_points.setFilePath("")
         self.file_base.setFilePath("")
+        if hasattr(self, "file_satellite"):
+            self.file_satellite.setFilePath("")
+        if hasattr(self, "chk_use_google_sat"):
+            self.chk_use_google_sat.setChecked(False)
         self.radio_memory.setChecked(True)
         self.file_widget_gpkg.setFilePath("")
         self.settings.remove(SETTINGS_KEY_SELECTED_RULES)
@@ -10216,7 +10271,9 @@ class CbmsmvDialog(QDialog):
 
         return sublayer_items
 
-    def _load_primary_input_sources_if_requested(self, form2_path: str, points_path: str, base_path: str):
+    def _load_primary_input_sources_if_requested(
+        self, form2_path: str, points_path: str, base_path: str, satellite_path: str = ""
+    ):
         """Load checked primary input data sources into their own QGIS Layer Group."""
         if not hasattr(self, "chk_load_inputs_canvas") or not self.chk_load_inputs_canvas.isChecked():
             return
@@ -10287,6 +10344,124 @@ class CbmsmvDialog(QDialog):
         self.chk_load_inputs_canvas.setChecked(False)
         self._user_toggled_load_inputs = False
 
+    def _load_satellite_imagery_if_needed(self, satellite_path: str = "") -> None:
+        """
+        Load local Satellite Image (pppmm_img.gpkg) raster at the bottom of the QGIS Layers Panel,
+        or fall back to online Google Satellite (XYZ) if no valid local file is set and checkbox is checked.
+        Always deduplicates against already-loaded layers so it is safe to call on every run.
+        """
+        proj = self.project if self.project else QgsProject.instance()
+        if not proj:
+            return
+        root = proj.layerTreeRoot()
+
+        # Priority 1: Local Satellite Image (pppmm_img.gpkg / .tif / .mbtiles)
+        if satellite_path and os.path.exists(satellite_path):
+            try:
+                norm_sat = os.path.normcase(os.path.abspath(satellite_path))
+                already_loaded = any(
+                    isinstance(lyr, QgsRasterLayer)
+                    and lyr.isValid()
+                    and norm_sat in os.path.normcase(lyr.source().replace("/", os.sep))
+                    for lyr in proj.mapLayers().values()
+                )
+                if already_loaded:
+                    return
+
+                sat_layers_to_add: List[Tuple[str, str, str]] = []
+                # 1a. Try QGIS Provider Registry sublayer discovery
+                try:
+                    sublayers = QgsProviderRegistry.instance().querySublayers(satellite_path)
+                    for sub in sublayers:
+                        if sub.type() == QgsMapLayer.RasterLayer or str(sub.providerKey()).lower() == "gdal":
+                            sat_layers_to_add.append((
+                                sub.uri(),
+                                sub.name() or os.path.splitext(os.path.basename(satellite_path))[0],
+                                sub.providerKey() or "gdal",
+                            ))
+                except Exception:
+                    pass
+
+                # 1b. Bulletproof sqlite3 lookup for GeoPackage raster tile tables
+                if not sat_layers_to_add and satellite_path.lower().endswith(".gpkg"):
+                    try:
+                        import sqlite3
+                        conn = sqlite3.connect(satellite_path)
+                        try:
+                            cur = conn.execute(
+                                "SELECT table_name FROM gpkg_contents "
+                                "WHERE lower(data_type) IN ('tiles', '2d-gridded-coverage')"
+                            )
+                            for (tbl_name,) in cur.fetchall():
+                                if tbl_name:
+                                    sat_layers_to_add.append((
+                                        f"GPKG:{satellite_path}:{tbl_name}",
+                                        str(tbl_name),
+                                        "gdal",
+                                    ))
+                        finally:
+                            conn.close()
+                    except Exception:
+                        pass
+
+                # 1c. Direct GDAL fallback
+                if not sat_layers_to_add:
+                    sat_layers_to_add.append((
+                        satellite_path,
+                        os.path.splitext(os.path.basename(satellite_path))[0],
+                        "gdal",
+                    ))
+
+                sat_loaded = 0
+                for s_uri, s_name, s_prov in sat_layers_to_add:
+                    rlayer = QgsRasterLayer(s_uri, s_name, s_prov)
+                    if rlayer.isValid():
+                        proj.addMapLayer(rlayer, False)
+                        if root is not None:
+                            root.insertLayer(-1, rlayer)
+                        else:
+                            proj.addMapLayer(rlayer)
+                        sat_loaded += 1
+                if sat_loaded > 0:
+                    self._log_success(
+                        f"Loaded local Satellite Image '{os.path.basename(satellite_path)}' ({sat_loaded} raster layer(s)) at bottom of Layers Panel."
+                    )
+                    if self.iface and self.iface.mapCanvas():
+                        self.iface.mapCanvas().refresh()
+                else:
+                    self._log_error(f"Could not load valid raster layer from Satellite Image: {satellite_path}")
+            except Exception as e:
+                self._log_error(f"Failed to load local Satellite Image into QGIS Layers Panel: {e}")
+            return
+
+        # Priority 2 (Fallback): Online Google Satellite XYZ
+        if hasattr(self, "chk_use_google_sat") and self.chk_use_google_sat.isChecked():
+            try:
+                has_google_sat = any(
+                    isinstance(lyr, QgsRasterLayer)
+                    and lyr.isValid()
+                    and (
+                        "mt1.google.com/vt/lyrs" in lyr.source().lower()
+                        or lyr.name().strip().lower() == "google satellite"
+                    )
+                    for lyr in proj.mapLayers().values()
+                )
+                if not has_google_sat:
+                    glayer = QgsRasterLayer(GOOGLE_SATELLITE_XYZ_URI, "Google Satellite", "wms")
+                    if glayer.isValid():
+                        proj.addMapLayer(glayer, False)
+                        if root is not None:
+                            root.insertLayer(-1, glayer)
+                        else:
+                            proj.addMapLayer(glayer)
+                        self._log_success("Loaded online Google Satellite (XYZ) at bottom of Layers Panel.")
+                        if self.iface and self.iface.mapCanvas():
+                            self.iface.mapCanvas().refresh()
+                    else:
+                        self._log_warning("Could not initialize online Google Satellite (XYZ) layer (check internet connection).")
+            except Exception as e:
+                self._log_warning(f"Failed to load online Google Satellite (XYZ): {e}")
+
     # -----------------------------------------------------------------------
     # Execution Logic: Iterating Selected Algorithms
     # -----------------------------------------------------------------------
@@ -10313,6 +10488,7 @@ class CbmsmvDialog(QDialog):
         form2_path = self.file_form2.filePath().strip()
         points_path = self.file_points.filePath().strip()
         base_path = self.file_base.filePath().strip()
+        satellite_path = self.file_satellite.filePath().strip() if hasattr(self, "file_satellite") else ""
 
         # 1. Verify primary file inputs
         if not form2_path:
@@ -10449,7 +10625,9 @@ class CbmsmvDialog(QDialog):
         feedback = ProcessingFeedbackBridge(self._log_info, self._log_warning, self._log_error)
 
         # Load primary input data sources into QGIS Layers Panel if requested by user
-        self._load_primary_input_sources_if_requested(form2_path, points_path, base_path)
+        self._load_primary_input_sources_if_requested(form2_path, points_path, base_path, satellite_path)
+        # Always ensure configured satellite imagery (local GPKG or online fallback) is loaded if not already present
+        self._load_satellite_imagery_if_needed(satellite_path)
 
         # Remove existing '2027 CBMS MV Results' group to prevent stale error layers
         if self.should_group_layers:
