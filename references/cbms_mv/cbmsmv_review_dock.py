@@ -22,7 +22,7 @@ from qgis.core import (
     QgsApplication,
     QgsField,
 )
-from qgis.PyQt.QtCore import Qt, pyqtSignal, QVariant
+from qgis.PyQt.QtCore import Qt, QTimer, pyqtSignal, QVariant
 from qgis.PyQt.QtGui import QFont, QColor, QIcon
 from qgis.PyQt.QtWidgets import (
     QDockWidget,
@@ -142,7 +142,8 @@ class CbmsMvReviewDock(QDockWidget):
             return
 
         field_names_lower = {f.name().lower(): f.name() for f in self.error_layer.fields()}
-        fid_col = field_names_lower.get("sf_fid") or field_names_lower.get("fid") or field_names_lower.get("df_fid")
+        sf_fid_col = field_names_lower.get("sf_fid") or field_names_lower.get("fid")
+        fid_col = sf_fid_col or field_names_lower.get("df_fid")
         uuid_col = (
             field_names_lower.get("sf_map_uuid")
             or field_names_lower.get("map_uuid")
@@ -159,12 +160,15 @@ class CbmsMvReviewDock(QDockWidget):
             return not s or s.lower() in ("null", "none")
 
         for feat in self.error_layer.getFeatures():
+            raw_sf_fid = feat[sf_fid_col] if sf_fid_col else None
+            sf_fid_val = raw_sf_fid if (sf_fid_col and not _is_empty(raw_sf_fid)) else None
             raw_fid = feat[fid_col] if fid_col else None
             source_fid = raw_fid if (fid_col and not _is_empty(raw_fid)) else feat.id()
             uuid_val = feat[uuid_col] if uuid_col else None
             uuid_str = str(uuid_val).strip() if uuid_val is not None else ""
             self.error_features.append({
                 "fid": source_fid,
+                "sf_fid": sf_fid_val,
                 "error_fid": feat.id(),
                 "map_uuid": uuid_str,
                 "feature": feat,
@@ -460,10 +464,11 @@ class CbmsMvReviewDock(QDockWidget):
 
         current_item = self.error_features[index]
         current_fid = current_item["fid"]
+        current_sf_fid = current_item.get("sf_fid")
         current_uuid = current_item["map_uuid"]
 
-        # Locate feature on main layer and error layer
-        main_feat = self._find_main_feature(fid=current_fid, map_uuid=current_uuid)
+        # Locate feature on main layer (using sf_fid when available, else strictly map_uuid) and error layer
+        main_feat = self._find_main_feature(fid=current_sf_fid, map_uuid=current_uuid)
         err_feat = current_item["feature"]
 
         # Check if feature is marked deleted
@@ -481,6 +486,8 @@ class CbmsMvReviewDock(QDockWidget):
         info_parts = [f"FID #{current_fid}"]
         if current_uuid:
             info_parts.append(f"UUID: {current_uuid}")
+        if self.main_layer and self.main_layer.isValid() and main_feat is None:
+            info_parts.append("[NOT FOUND IN GEOJSON]")
         if is_del:
             info_parts.append("[DELETED]")
         self._style_delete_button(is_deleted=is_del)
@@ -597,14 +604,22 @@ class CbmsMvReviewDock(QDockWidget):
                     return feat
 
         # 3. Fallback: Locate by fid attribute if 'fid' field exists in main_layer
+        #    (only when no map_uuid was provided, or when the candidate's map_uuid matches)
         if clean_fid is not None and "fid" in [f.name().lower() for f in self.main_layer.fields()]:
             try:
                 if isinstance(clean_fid, int):
                     expr = f'"fid" = {clean_fid}'
                 else:
                     expr = f'"fid" = \'{str(clean_fid).replace(chr(39), chr(39)+chr(39))}\''
+                clean_u = str(map_uuid).strip() if map_uuid else ""
+                if clean_u.lower() in ("null", "none"):
+                    clean_u = ""
                 req = QgsFeatureRequest().setFilterExpression(expr)
                 for feat in self.main_layer.getFeatures(req):
+                    if clean_u and u_col:
+                        feat_u = str(feat[u_col] or "").strip()
+                        if feat_u != clean_u:
+                            continue
                     return feat
             except Exception:
                 pass
@@ -618,11 +633,44 @@ class CbmsMvReviewDock(QDockWidget):
 
         canvas = self.iface.mapCanvas()
 
-        # Target layer for zoom and editing
-        target_layer = self.main_layer if (self.main_layer and self.main_layer.isValid()) else self.error_layer
-        target_feat = main_feat if main_feat else err_feat
+        # Target layer for zoom and editing: never use err_feat's ID against main_layer
+        if main_feat is not None and self.main_layer and self.main_layer.isValid():
+            target_layer = self.main_layer
+            target_feat = main_feat
+        elif self.main_layer and self.main_layer.isValid():
+            # Clear stale selection so user isn't misled by a previously highlighted point
+            try:
+                self.main_layer.removeSelection()
+                canvas.refresh()
+            except Exception:
+                pass
+            if self.error_layer and self.error_layer.isValid() and self.error_layer.isSpatial() and err_feat:
+                target_layer = self.error_layer
+                target_feat = err_feat
+            else:
+                current_item = (
+                    self.error_features[self.current_index]
+                    if (self.error_features and 0 <= self.current_index < len(self.error_features))
+                    else None
+                )
+                uuid_str = current_item.get("map_uuid", "") if current_item else ""
+                uuid_info = f" (UUID: {uuid_str})" if uuid_str else ""
+                QMessageBox.information(
+                    self,
+                    "Point Not Found",
+                    f"No matching geotagged point found in '{self.main_layer.name()}'{uuid_info}.\n\nCannot zoom to its location.",
+                )
+                return
+        else:
+            target_layer = self.error_layer
+            target_feat = err_feat
 
         if not target_layer or not target_layer.isValid() or not target_feat:
+            QMessageBox.information(
+                self,
+                "Point Not Found",
+                "No matching geotagged point found to zoom to.",
+            )
             return
 
         fid = target_feat.id()
@@ -637,10 +685,31 @@ class CbmsMvReviewDock(QDockWidget):
                 target_layer.startEditing()
 
             # Zoom and flash on canvas
-            if target_layer.isSpatial():
+            if target_layer.isSpatial() and target_feat.hasGeometry() and not target_feat.geometry().isEmpty():
                 canvas.zoomToFeatureIds(target_layer, [fid])
-                canvas.flashFeatureIds(target_layer, [fid])
                 canvas.refresh()
+
+                def _do_flash(c=canvas, lyr=target_layer, f_id=fid):
+                    try:
+                        if c and lyr and lyr.isValid():
+                            c.flashFeatureIds(
+                                lyr,
+                                [f_id],
+                                QColor(255, 0, 0, 220),
+                                QColor(255, 255, 0, 0),
+                                5,
+                                350,
+                            )
+                    except Exception:
+                        pass
+
+                QTimer.singleShot(150, _do_flash)
+            else:
+                QMessageBox.information(
+                    self,
+                    "Cannot Zoom to Point",
+                    f"Record FID #{fid} has no valid point geometry to zoom to.",
+                )
         except Exception:
             pass
 
@@ -654,26 +723,34 @@ class CbmsMvReviewDock(QDockWidget):
 
         current_item = self.error_features[self.current_index]
         current_fid = current_item["fid"]
+        current_sf_fid = current_item.get("sf_fid")
         current_uuid = current_item["map_uuid"]
 
-        # Target layer
-        target_layer = self.main_layer if (self.main_layer and self.main_layer.isValid()) else self.error_layer
-        if not target_layer or not target_layer.isValid():
-            QMessageBox.warning(self, "Cannot Edit", "The map layer could not be opened for editing.")
-            return
-
-        # Target feature: locate on main layer first, fallback to error layer
-        target_feat = self._find_main_feature(fid=current_fid, map_uuid=current_uuid) if self.main_layer else current_item["feature"]
-        if not target_feat:
+        # Target layer and matching feature (never pass an error_layer feature to main_layer)
+        if self.main_layer and self.main_layer.isValid():
+            target_layer = self.main_layer
+            target_feat = self._find_main_feature(fid=current_sf_fid, map_uuid=current_uuid)
+            if not target_feat or not target_feat.isValid():
+                uuid_msg = f" (UUID: {current_uuid})" if current_uuid else ""
+                QMessageBox.warning(
+                    self,
+                    "Record Not Found",
+                    f"No matching feature found in '{target_layer.name()}' for record #{current_fid}{uuid_msg}.",
+                )
+                return
+        else:
+            target_layer = self.error_layer
+            if not target_layer or not target_layer.isValid():
+                QMessageBox.warning(self, "Cannot Edit", "The map layer could not be opened for editing.")
+                return
             target_feat = current_item["feature"]
-
-        if not target_feat or not target_feat.isValid():
-            QMessageBox.warning(
-                self,
-                "Record Not Found",
-                f"Could not find record #{current_fid} in '{target_layer.name()}'.",
-            )
-            return
+            if not target_feat or not target_feat.isValid():
+                QMessageBox.warning(
+                    self,
+                    "Record Not Found",
+                    f"Could not find record #{current_fid} in '{target_layer.name()}'.",
+                )
+                return
 
         if self.iface:
             # Set target layer as active in QGIS
@@ -851,9 +928,10 @@ class CbmsMvReviewDock(QDockWidget):
 
         current_item = self.error_features[self.current_index]
         current_fid = current_item["fid"]
+        current_sf_fid = current_item.get("sf_fid")
         current_uuid = current_item["map_uuid"]
         err_feat = current_item["feature"]
-        main_feat = self._find_main_feature(fid=current_fid, map_uuid=current_uuid) if self.main_layer else None
+        main_feat = self._find_main_feature(fid=current_sf_fid, map_uuid=current_uuid) if self.main_layer else None
 
         target_feat = main_feat if main_feat else err_feat
         is_already_deleted = False
