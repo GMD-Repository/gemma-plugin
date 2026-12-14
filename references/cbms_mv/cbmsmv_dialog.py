@@ -92,6 +92,8 @@ from qgis.PyQt.QtWidgets import (
     QDockWidget,
     QComboBox,
     QMenu,
+    QListWidget,
+    QListWidgetItem,
 )
 try:
     from qgis.PyQt.QtWidgets import QAction, QActionGroup
@@ -233,7 +235,7 @@ except (ImportError, ValueError):
         CBMS_MV_CATEGORIES = {}
         get_rule_category = lambda v: "other"
         get_category_info = lambda k: {"label": k.title(), "desc": "", "icon": "mActionOptions.svg"}
-        get_rule_workflow_info = lambda v, f=0: (5000000, "Phase 5: Other Checks")
+        get_rule_workflow_info = lambda v, f=0, status="", custom_order=None: (5000000, "Phase 5: Other Checks")
 
 
 # ---------------------------------------------------------------------------
@@ -574,6 +576,10 @@ class CbmsmvDialog(QDialog):
         self._move_point_shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
         self._move_point_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._move_point_shortcut.activated.connect(self._on_shortcut_toggle_move_point)
+
+        self._map_view_shortcut = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
+        self._map_view_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._map_view_shortcut.activated.connect(lambda: self._toggle_feature_preview())
 
         # Scoped Keyboard Shortcuts Cheat-Sheet triggers (F1 and Ctrl+/)
         self._shortcuts_f1 = QShortcut(QKeySequence("F1"), self)
@@ -1051,7 +1057,7 @@ class CbmsmvDialog(QDialog):
         if not preview_hdr_icon.isNull():
             self.btn_feature_preview.setIcon(preview_hdr_icon)
             self.btn_feature_preview.setIconSize(QSize(16, 16))
-        self.btn_feature_preview.setToolTip("Map View — Show or hide the live Map View side panel")
+        self.btn_feature_preview.setToolTip("Map View (Ctrl+Shift+M) — Show or hide the live Map View side panel")
         self.btn_feature_preview.clicked.connect(self._toggle_feature_preview)
         bar_layout.addWidget(self.btn_feature_preview)
 
@@ -1135,6 +1141,7 @@ class CbmsmvDialog(QDialog):
         (
             "Map View",
             [
+                ("Ctrl+Shift+M", "Show or hide the Map View side panel", "Global"),
                 ("Ctrl+M", "Toggle Move Point ON / OFF", "Map View / Recenter"),
                 ("Ctrl+Shift+L", "Auto-Style all loaded layers (QML)", "Map View"),
             ],
@@ -3040,19 +3047,89 @@ class CbmsmvDialog(QDialog):
         legend_row.addStretch(1)
         layout.addLayout(legend_row)
 
-        # Inspect Layer Selector Row (controls which layer snaps & shows details in the bubble)
-        layer_row = QHBoxLayout()
-        layer_row.setSpacing(6)
-        lbl_lyr = QLabel("Inspect Layer")
-        lbl_lyr.setStyleSheet(f"font-size: 11px; color: {colors['text_secondary']}; border: none;")
-        layer_row.addWidget(lbl_lyr)
+        # Compact single-row Inspect Layer + Move Point Snapping controls
+        controls_row = QHBoxLayout()
+        controls_row.setSpacing(6)
+        controls_row.setContentsMargins(0, 0, 0, 0)
+
+        compact_combo_style = f"""
+            QComboBox {{
+                font-size: 10px;
+                padding: 1px 6px;
+                min-height: 20px;
+                max-height: 22px;
+                border: 1px solid {colors['border']};
+                border-radius: 3px;
+                background-color: {colors['surface_elevated']};
+                color: {colors['text_primary']};
+            }}
+            QComboBox:focus {{
+                border-color: {colors['border_focus']};
+            }}
+        """
+
+        self._chk_preview_inspect = QCheckBox("Inspect:")
+        self._chk_preview_inspect.setCursor(Qt.PointingHandCursor)
+        self._chk_preview_inspect.setStyleSheet(f"font-size: 10px; color: {colors['text_secondary']}; border: none;")
+        saved_inspect_on = self.settings.value("cbms_mv/preview_inspect_enabled", True, type=bool)
+        self._chk_preview_inspect.setChecked(bool(saved_inspect_on))
+        self._chk_preview_inspect.setToolTip("Show or hide the hover attribute tooltip bubble in Map View")
+        controls_row.addWidget(self._chk_preview_inspect)
 
         self._combo_preview_layer = QComboBox()
-        self._combo_preview_layer.setToolTip("Choose which vector layer to snap to and inspect in the hover bubble")
+        self._combo_preview_layer.setFixedHeight(22)
+        self._combo_preview_layer.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._combo_preview_layer.setStyleSheet(compact_combo_style)
+        self._combo_preview_layer.setToolTip("Choose which vector layer to inspect in the hover bubble")
         self._combo_preview_layer.addItem("Auto (Active / Building Points)", "")
+        self._combo_preview_layer.setEnabled(self._chk_preview_inspect.isChecked())
         self._combo_preview_layer.currentIndexChanged.connect(lambda _: self._hide_preview_snap_bubble())
-        layer_row.addWidget(self._combo_preview_layer, stretch=1)
-        layout.addLayout(layer_row)
+        controls_row.addWidget(self._combo_preview_layer, stretch=1)
+
+        def _on_preview_inspect_toggled(checked: bool) -> None:
+            self._combo_preview_layer.setEnabled(bool(checked))
+            try:
+                self.settings.setValue("cbms_mv/preview_inspect_enabled", bool(checked))
+            except Exception:
+                pass
+            if not checked:
+                self._hide_preview_snap_bubble()
+
+        self._chk_preview_inspect.toggled.connect(_on_preview_inspect_toggled)
+
+        self._chk_preview_snap = QCheckBox("Snap:")
+        self._chk_preview_snap.setCursor(Qt.PointingHandCursor)
+        self._chk_preview_snap.setStyleSheet(f"font-size: 10px; color: {colors['text_secondary']}; border: none;")
+        saved_snap_on = self.settings.value("cbms_mv/preview_snap_enabled", True, type=bool)
+        self._chk_preview_snap.setChecked(bool(saved_snap_on))
+        self._chk_preview_snap.setToolTip(
+            "Snap moved points to the nearest point in the selected snap layer (within 15 px)"
+        )
+        controls_row.addWidget(self._chk_preview_snap)
+
+        self._combo_preview_snap_layer = QComboBox()
+        self._combo_preview_snap_layer.setFixedHeight(22)
+        self._combo_preview_snap_layer.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._combo_preview_snap_layer.setStyleSheet(compact_combo_style)
+        self._combo_preview_snap_layer.setToolTip(
+            "Choose which point layer Move Point snaps to (defaults to *_bldg_point)"
+        )
+        self._combo_preview_snap_layer.addItem("Auto (*_bldg_point)", "__auto_bldg_point__")
+        self._combo_preview_snap_layer.setEnabled(self._chk_preview_snap.isChecked())
+        controls_row.addWidget(self._combo_preview_snap_layer, stretch=1)
+
+        def _on_preview_snap_toggled(checked: bool) -> None:
+            self._combo_preview_snap_layer.setEnabled(bool(checked))
+            try:
+                self.settings.setValue("cbms_mv/preview_snap_enabled", bool(checked))
+            except Exception:
+                pass
+            if not checked:
+                self._hide_preview_snap_bubble()
+
+        self._chk_preview_snap.toggled.connect(_on_preview_snap_toggled)
+        self._combo_preview_snap_layer.currentIndexChanged.connect(lambda _: self._hide_preview_snap_bubble())
+        layout.addLayout(controls_row)
 
         # Embedded Native QgsMapCanvas
         self._preview_canvas = None
@@ -3326,6 +3403,7 @@ class CbmsmvDialog(QDialog):
         if self._preview_canvas is None or not is_valid_qobject(self._preview_canvas):
             return
 
+        self._refresh_preview_layer_combo()
         proj = self.project if self.project else QgsProject.instance()
         live_layers: List[QgsMapLayer] = []
         init_ext: Optional[QgsRectangle] = None
@@ -3410,6 +3488,161 @@ class CbmsmvDialog(QDialog):
                     combo.setCurrentIndex(idx)
         finally:
             combo.blockSignals(False)
+
+        self._refresh_preview_snap_layer_combo(vec_layers)
+
+    def _refresh_preview_snap_layer_combo(self, vec_layers: Optional[List[QgsVectorLayer]] = None) -> None:
+        """Populate the Map View 'Snap Move' dropdown with available Point vector layers (defaulting to *_bldg_point)."""
+        if not hasattr(self, "_combo_preview_snap_layer") or not is_valid_qobject(self._combo_preview_snap_layer):
+            return
+        combo = self._combo_preview_snap_layer
+        prev_id = str(combo.currentData() or "__auto_bldg_point__")
+
+        if vec_layers is None:
+            proj = self.project if self.project else QgsProject.instance()
+            vec_layers = []
+            seen_ids = set()
+            if self.iface and self.iface.mapCanvas():
+                for lyr in self.iface.mapCanvas().layers():
+                    if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.isSpatial() and lyr.id() not in seen_ids:
+                        vec_layers.append(lyr)
+                        seen_ids.add(lyr.id())
+            if proj:
+                for lyr in proj.mapLayers().values():
+                    if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.isSpatial() and lyr.id() not in seen_ids:
+                        vec_layers.append(lyr)
+                        seen_ids.add(lyr.id())
+
+        point_layers = [lyr for lyr in vec_layers if lyr.geometryType() == QgsWkbTypes.PointGeometry]
+        auto_match = next(
+            (lyr for lyr in point_layers if lyr.name().lower().endswith("_bldg_point")),
+            next((lyr for lyr in point_layers if "bldg_point" in lyr.name().lower()), None),
+        )
+        auto_label = f"Auto (*_bldg_point → {auto_match.name()})" if auto_match else "Auto (*_bldg_point — not loaded)"
+
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem(auto_label, "__auto_bldg_point__")
+            for lyr in point_layers:
+                combo.addItem(lyr.name(), lyr.id())
+            idx = combo.findData(prev_id)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+
+    def _resolve_preview_snap_layer(self) -> Optional[QgsVectorLayer]:
+        """Return the active Move Point snap target Point layer, or None if snapping is disabled/unavailable."""
+        if not hasattr(self, "_chk_preview_snap") or not is_valid_qobject(self._chk_preview_snap):
+            return None
+        if not self._chk_preview_snap.isChecked():
+            return None
+        proj = self.project if self.project else QgsProject.instance()
+        chosen_id = (
+            str(self._combo_preview_snap_layer.currentData() or "__auto_bldg_point__").strip()
+            if (hasattr(self, "_combo_preview_snap_layer") and is_valid_qobject(self._combo_preview_snap_layer))
+            else "__auto_bldg_point__"
+        )
+        if chosen_id and chosen_id != "__auto_bldg_point__" and proj:
+            lyr = proj.mapLayer(chosen_id)
+            if isinstance(lyr, QgsVectorLayer) and lyr.isValid() and lyr.geometryType() == QgsWkbTypes.PointGeometry:
+                return lyr
+            return None
+
+        # Auto mode: find *_bldg_point point layer
+        candidates: List[QgsVectorLayer] = []
+        seen_ids = set()
+        if self.iface and self.iface.mapCanvas():
+            for lyr in self.iface.mapCanvas().layers():
+                if (
+                    isinstance(lyr, QgsVectorLayer)
+                    and lyr.isValid()
+                    and lyr.geometryType() == QgsWkbTypes.PointGeometry
+                    and lyr.id() not in seen_ids
+                ):
+                    candidates.append(lyr)
+                    seen_ids.add(lyr.id())
+        if proj:
+            for lyr in proj.mapLayers().values():
+                if (
+                    isinstance(lyr, QgsVectorLayer)
+                    and lyr.isValid()
+                    and lyr.geometryType() == QgsWkbTypes.PointGeometry
+                    and lyr.id() not in seen_ids
+                ):
+                    candidates.append(lyr)
+                    seen_ids.add(lyr.id())
+
+        for lyr in candidates:
+            if lyr.name().lower().endswith("_bldg_point"):
+                return lyr
+        for lyr in candidates:
+            if "bldg_point" in lyr.name().lower():
+                return lyr
+        return None
+
+    def _find_preview_snap_point(
+        self,
+        map_pt: Any,
+        tol_px: float = 15.0,
+    ) -> Tuple[Optional[QgsPointXY], Optional[str], Optional[int]]:
+        """Find the nearest point in the configured snap layer within `tol_px` pixels of `map_pt` (in canvas CRS)."""
+        canvas = getattr(self, "_preview_canvas", None)
+        snap_layer = self._resolve_preview_snap_layer()
+        if canvas is None or not is_valid_qobject(canvas) or not snap_layer or not snap_layer.isValid():
+            return None, None, None
+
+        proj = self.project if self.project else QgsProject.instance()
+        tctx = proj.transformContext() if proj else QgsProject.instance().transformContext()
+        dest_crs = canvas.mapSettings().destinationCrs()
+        snap_crs = snap_layer.crs() if snap_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
+        tol_dest = max(canvas.mapUnitsPerPixel() * float(tol_px), 1e-9)
+
+        rect_dest = QgsRectangle(
+            map_pt.x() - tol_dest,
+            map_pt.y() - tol_dest,
+            map_pt.x() + tol_dest,
+            map_pt.y() + tol_dest,
+        )
+        search_rect = rect_dest
+        xform_to_dest = None
+        if dest_crs and dest_crs.isValid() and snap_crs != dest_crs:
+            try:
+                search_rect = QgsCoordinateTransform(dest_crs, snap_crs, tctx).transformBoundingBox(rect_dest)
+                xform_to_dest = QgsCoordinateTransform(snap_crs, dest_crs, tctx)
+            except Exception:
+                return None, None, None
+
+        best_pt: Optional[QgsPointXY] = None
+        best_fid: Optional[int] = None
+        best_dist_sq = tol_dest * tol_dest
+        try:
+            req = QgsFeatureRequest().setFilterRect(search_rect).setSubsetOfAttributes([])
+            for cand in snap_layer.getFeatures(req):
+                cg = cand.geometry()
+                if not cg or cg.isEmpty():
+                    continue
+                cg_dest = QgsGeometry(cg)
+                if xform_to_dest is not None:
+                    cg_dest.transform(xform_to_dest)
+                if cg_dest.isMultipart():
+                    pts = cg_dest.asMultiPoint()
+                    if not pts:
+                        continue
+                    cpt = pts[0]
+                else:
+                    cpt = cg_dest.asPoint()
+                d_sq = (cpt.x() - map_pt.x()) ** 2 + (cpt.y() - map_pt.y()) ** 2
+                if d_sq <= best_dist_sq:
+                    best_dist_sq = d_sq
+                    best_pt = QgsPointXY(cpt.x(), cpt.y())
+                    best_fid = cand.id()
+        except Exception:
+            return None, None, None
+
+        if best_pt is not None:
+            return best_pt, snap_layer.name(), best_fid
+        return None, None, None
 
     def _resolve_preview_inspect_layer(self) -> Optional[QgsVectorLayer]:
         """Return the vector layer chosen in the 'Inspect Layer' dropdown (or Auto active/main layer)."""
@@ -3582,6 +3815,23 @@ class CbmsmvDialog(QDialog):
         finally:
             self._syncing_preview_extent = False
 
+        # Flash the focused point in Map View right after the canvas finishes redrawing
+        def _do_preview_flash(c=self._preview_canvas, lyr=source_layer, f_id=feat.id()):
+            try:
+                if c is not None and is_valid_qobject(c) and lyr and lyr.isValid():
+                    c.flashFeatureIds(
+                        lyr,
+                        [f_id],
+                        QColor(255, 0, 0, 220),
+                        QColor(255, 255, 0, 0),
+                        5,
+                        350,
+                    )
+            except Exception:
+                pass
+
+        QTimer.singleShot(150, _do_preview_flash)
+
         # Update footer coordinates & nearby count
         coord_txt = ""
         try:
@@ -3659,7 +3909,12 @@ class CbmsmvDialog(QDialog):
         src_crs = source_layer.crs() if source_layer.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:4326")
         wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
 
-        # Transform clicked point to source_layer CRS (for geometry) and WGS84 (for lon/lat attributes)
+        # Apply Move Point snapping (defaults to *_bldg_point if enabled)
+        snapped_pt, snap_lyr_name, snap_fid = self._find_preview_snap_point(map_pt, tol_px=15.0)
+        if snapped_pt is not None:
+            map_pt = snapped_pt
+
+        # Transform clicked (or snapped) point to source_layer CRS (for geometry) and WGS84 (for lon/lat attributes)
         pt_layer = QgsPointXY(map_pt.x(), map_pt.y())
         if dest_crs and dest_crs.isValid() and dest_crs != src_crs:
             try:
@@ -3779,8 +4034,9 @@ class CbmsmvDialog(QDialog):
                 f"FID #{feat.id()} • ({new_lon_str}, {new_lat_str}) • Moved (Press Ctrl+S to save)"
             )
         if hasattr(self, "lbl_footer_status") and is_valid_qobject(self.lbl_footer_status):
+            snap_note = f" [snapped to {snap_lyr_name} #{snap_fid}]" if snap_lyr_name else ""
             self.lbl_footer_status.setText(
-                f"Moved FID #{feat.id()} to ({new_lon_str}, {new_lat_str}) and updated lon/lat (Press Ctrl+S to save)"
+                f"Moved FID #{feat.id()} to ({new_lon_str}, {new_lat_str}){snap_note} and updated lon/lat (Press Ctrl+S to save)"
             )
         self._mark_unsaved_table_edit()
 
@@ -3814,6 +4070,23 @@ class CbmsmvDialog(QDialog):
         canvas.setExtent(zoom_rect)
         canvas.refresh()
 
+        # Flash the feature right after the canvas finishes redrawing the zoomed extent
+        def _do_flash(c=canvas, lyr=source_layer, fid=feat.id()):
+            try:
+                if c and lyr and lyr.isValid():
+                    c.flashFeatureIds(
+                        lyr,
+                        [fid],
+                        QColor(255, 0, 0, 220),
+                        QColor(255, 255, 0, 0),
+                        5,
+                        350,
+                    )
+            except Exception:
+                pass
+
+        QTimer.singleShot(150, _do_flash)
+
     def eventFilter(self, obj, event):
         """Hide the Map View snap bubble immediately when the cursor leaves the Map View canvas."""
         if obj is getattr(self, "_preview_canvas", None) and event.type() in (QEvent.Leave, QEvent.Hide):
@@ -3839,6 +4112,24 @@ class CbmsmvDialog(QDialog):
         canvas = getattr(self, "_preview_canvas", None)
         map_pt = getattr(self, "_preview_hover_pt", None)
         if canvas is None or not is_valid_qobject(canvas) or map_pt is None:
+            self._hide_preview_snap_bubble()
+            return
+
+        # When Move Point mode is active, show live snap ring for the Move Point snap target instead of inspect bubble
+        btn_move = getattr(self, "_btn_preview_move_point", None)
+        if btn_move is not None and is_valid_qobject(btn_move) and btn_move.isChecked():
+            if hasattr(self, "_preview_bubble") and self._preview_bubble is not None and is_valid_qobject(self._preview_bubble):
+                self._preview_bubble.hide()
+            snapped_pt, _, _ = self._find_preview_snap_point(map_pt, tol_px=15.0)
+            if self._preview_rb_snap is not None and is_valid_qobject(self._preview_rb_snap):
+                self._preview_rb_snap.reset(QgsWkbTypes.PointGeometry)
+                if snapped_pt is not None:
+                    self._preview_rb_snap.setToGeometry(QgsGeometry.fromPointXY(snapped_pt), None)
+            return
+
+        # Respect Inspect toggle — hide hover tooltip bubble when turned off
+        chk_inspect = getattr(self, "_chk_preview_inspect", None)
+        if chk_inspect is not None and is_valid_qobject(chk_inspect) and not chk_inspect.isChecked():
             self._hide_preview_snap_bubble()
             return
 
@@ -3892,7 +4183,15 @@ class CbmsmvDialog(QDialog):
                         best_geom_dest = cursor_geom_dest
                         break
                 else:
-                    cpt = cg_dest.centroid().asPoint() if cg_dest.type() != QgsWkbTypes.PointGeometry else cg_dest.asPoint()
+                    if cg_dest.type() != QgsWkbTypes.PointGeometry:
+                        cpt = cg_dest.centroid().asPoint()
+                    elif cg_dest.isMultipart():
+                        mpts = cg_dest.asMultiPoint()
+                        if not mpts:
+                            continue
+                        cpt = mpts[0]
+                    else:
+                        cpt = cg_dest.asPoint()
                     d_sq = (cpt.x() - map_pt.x()) ** 2 + (cpt.y() - map_pt.y()) ** 2
                     if d_sq <= best_dist_sq:
                         best_dist_sq = d_sq
@@ -3994,7 +4293,13 @@ class CbmsmvDialog(QDialog):
         # Position floating bubble cleanly beside the snapped point on screen
         if self._preview_bubble is not None and is_valid_qobject(self._preview_bubble):
             try:
-                spt = best_geom_dest.centroid().asPoint() if best_geom_dest.type() != QgsWkbTypes.PointGeometry else best_geom_dest.asPoint()
+                if best_geom_dest.type() != QgsWkbTypes.PointGeometry:
+                    spt = best_geom_dest.centroid().asPoint()
+                elif best_geom_dest.isMultipart():
+                    mpts = best_geom_dest.asMultiPoint()
+                    spt = mpts[0] if mpts else map_pt
+                else:
+                    spt = best_geom_dest.asPoint()
                 pix = canvas.getCoordinateTransform().transform(spt)
                 global_pt = canvas.mapToGlobal(QPoint(int(pix.x()), int(pix.y())))
                 bx = global_pt.x() + 16
@@ -4031,6 +4336,251 @@ class CbmsmvDialog(QDialog):
             self._preview_last_target = None
         except Exception:
             pass
+
+    def _load_custom_rule_order(self) -> List[str]:
+        """Load user-customized rule sort order from QgsSettings (empty list = built-in default)."""
+        try:
+            raw = self.settings.value("cbms_mv/custom_rule_order", "", type=str)
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            pass
+        return []
+
+    def _save_custom_rule_order(self, order: List[str]) -> None:
+        """Persist user-customized rule sort order to QgsSettings (empty list clears override)."""
+        try:
+            if order:
+                self.settings.setValue("cbms_mv/custom_rule_order", json.dumps(order))
+            else:
+                self.settings.remove("cbms_mv/custom_rule_order")
+            self.settings.sync()
+        except Exception:
+            pass
+
+    def _open_custom_sort_order_dialog(
+        self,
+        execution_summary: List[Dict[str, Any]],
+        table: QTableWidget,
+        combo_sort: QComboBox,
+    ) -> None:
+        """Open a dialog allowing users to drag-and-drop or reorder the Default rule sort order."""
+        colors = self._get_theme_colors()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Customize Default Sort Order")
+        dlg.setMinimumSize(560, 480)
+        dlg.setStyleSheet(f"""
+            QDialog {{
+                background-color: {colors['dialog_bg']};
+                color: {colors['text_primary']};
+            }}
+            QLabel {{
+                color: {colors['text_primary']};
+            }}
+            QListWidget {{
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 6px;
+                padding: 4px;
+                font-size: 11px;
+            }}
+            QListWidget::item {{
+                padding: 6px 8px;
+                border-radius: 4px;
+            }}
+            QListWidget::item:selected {{
+                background-color: {colors['selected_item_bg']};
+                color: {colors['selected_item_text']};
+            }}
+            QPushButton {{
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 6px 12px;
+                font-size: 11px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                border-color: {colors['border_focus']};
+            }}
+        """)
+
+        main_lay = QVBoxLayout(dlg)
+        main_lay.setContentsMargins(14, 14, 14, 14)
+        main_lay.setSpacing(10)
+
+        hint_lbl = QLabel(
+            "Drag and drop rules (or use the buttons) to set your preferred priority order.\n"
+            "Flagged checks still appear above Clean checks, ordered by this list."
+        )
+        hint_lbl.setStyleSheet(f"color: {colors['text_secondary']}; font-size: 11px;")
+        hint_lbl.setWordWrap(True)
+        main_lay.addWidget(hint_lbl)
+
+        body_row = QHBoxLayout()
+        body_row.setSpacing(10)
+
+        list_widget = QListWidget()
+        list_widget.setDragDropMode(QAbstractItemView.InternalMove)
+        list_widget.setDefaultDropAction(Qt.MoveAction)
+        list_widget.setSelectionMode(QAbstractItemView.SingleSelection)
+        list_widget.setAlternatingRowColors(True)
+
+        # Build rule metadata from execution_summary + discovered rules
+        rule_name_map: Dict[str, str] = {}
+        for r in getattr(self, "_rules", []):
+            if isinstance(r, dict) and r.get("id"):
+                rule_name_map[r["id"]] = r.get("name", "")
+        for s in execution_summary:
+            vid = s.get("id", "")
+            if vid and vid not in rule_name_map:
+                rule_name_map[vid] = s.get("name", "")
+
+        all_ids = list(rule_name_map.keys())
+        current_custom = self._load_custom_rule_order()
+
+        def _populate_list(order_list: Optional[List[str]]) -> None:
+            list_widget.clear()
+            sorted_ids = sorted(
+                all_ids,
+                key=lambda vid: get_rule_workflow_info(vid, flags=1, custom_order=order_list)[0],
+            )
+            for idx, vid in enumerate(sorted_ids, start=1):
+                _, default_phase = get_rule_workflow_info(vid, flags=1)
+                rname = rule_name_map.get(vid, "")
+                label = f"{idx:02d}.  {vid}" + (f"  —  {rname}" if rname and rname != vid else "")
+                it = QListWidgetItem(label)
+                it.setData(Qt.UserRole, vid)
+                it.setToolTip(f"Rule: {vid}\nBuilt-in Default: {default_phase}")
+                list_widget.addItem(it)
+
+        def _renumber_items() -> None:
+            for i in range(list_widget.count()):
+                it = list_widget.item(i)
+                vid = it.data(Qt.UserRole)
+                rname = rule_name_map.get(vid, "")
+                it.setText(f"{i + 1:02d}.  {vid}" + (f"  —  {rname}" if rname and rname != vid else ""))
+
+        _populate_list(current_custom if current_custom else None)
+        list_widget.model().rowsMoved.connect(lambda *args: _renumber_items())
+        body_row.addWidget(list_widget, 1)
+
+        # Side reorder buttons
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(6)
+        btn_top = QPushButton("Move to Top")
+        btn_up = QPushButton("Move Up")
+        btn_down = QPushButton("Move Down")
+        btn_bottom = QPushButton("Move to Bottom")
+        btn_reset = QPushButton("Reset to Default")
+
+        def _move_selected(delta: Optional[int], to_edge: Optional[str] = None) -> None:
+            row_idx = list_widget.currentRow()
+            count = list_widget.count()
+            if row_idx < 0 or count <= 1:
+                return
+            if to_edge == "top":
+                new_idx = 0
+            elif to_edge == "bottom":
+                new_idx = count - 1
+            else:
+                new_idx = max(0, min(count - 1, row_idx + (delta or 0)))
+            if new_idx == row_idx:
+                return
+            item = list_widget.takeItem(row_idx)
+            list_widget.insertItem(new_idx, item)
+            list_widget.setCurrentRow(new_idx)
+            _renumber_items()
+
+        btn_top.clicked.connect(lambda: _move_selected(None, to_edge="top"))
+        btn_up.clicked.connect(lambda: _move_selected(-1))
+        btn_down.clicked.connect(lambda: _move_selected(1))
+        btn_bottom.clicked.connect(lambda: _move_selected(None, to_edge="bottom"))
+
+        state = {"reset_to_default": False}
+
+        def _on_reset() -> None:
+            state["reset_to_default"] = True
+            _populate_list(None)
+
+        btn_reset.clicked.connect(_on_reset)
+        list_widget.model().rowsMoved.connect(lambda *args: state.__setitem__("reset_to_default", False))
+        for b in (btn_top, btn_up, btn_down, btn_bottom):
+            b.clicked.connect(lambda: state.__setitem__("reset_to_default", False))
+
+        btn_col.addWidget(btn_top)
+        btn_col.addWidget(btn_up)
+        btn_col.addWidget(btn_down)
+        btn_col.addWidget(btn_bottom)
+        btn_col.addSpacing(12)
+        btn_col.addWidget(btn_reset)
+        btn_col.addStretch()
+        body_row.addLayout(btn_col)
+        main_lay.addLayout(body_row, 1)
+
+        # Bottom Save / Cancel buttons
+        footer_row = QHBoxLayout()
+        footer_row.addStretch()
+        btn_cancel = QPushButton("Cancel")
+        btn_save = QPushButton("Save && Apply")
+        btn_save.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors['accent']};
+                color: #FFFFFF;
+                border: none;
+                border-radius: 4px;
+                padding: 6px 16px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+        """)
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_save.clicked.connect(dlg.accept)
+        footer_row.addWidget(btn_cancel)
+        footer_row.addWidget(btn_save)
+        main_lay.addLayout(footer_row)
+
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        if state["reset_to_default"]:
+            new_order: List[str] = []
+        else:
+            new_order = [
+                list_widget.item(i).data(Qt.UserRole)
+                for i in range(list_widget.count())
+                if list_widget.item(i) and list_widget.item(i).data(Qt.UserRole)
+            ]
+
+        self._save_custom_rule_order(new_order)
+
+        # Immediately recalculate Workflow Rank column (col 7) and re-sort table
+        summary_status_map = {s.get("id", ""): s.get("status", "") for s in execution_summary}
+        table.setSortingEnabled(False)
+        for r in range(table.rowCount()):
+            id_item = table.item(r, 2)
+            flag_item = table.item(r, 5)
+            rank_item = table.item(r, 7)
+            if not (id_item and flag_item and rank_item):
+                continue
+            vid = id_item.data(Qt.UserRole) or id_item.text()
+            f_cnt = int(flag_item.data(Qt.UserRole) or 0)
+            st_str = summary_status_map.get(vid, "")
+            wf_rank, wf_phase = get_rule_workflow_info(
+                vid, flags=f_cnt, status=st_str, custom_order=new_order or None
+            )
+            rank_item.setText(str(wf_rank))
+            rank_item.setData(Qt.UserRole, int(wf_rank))
+            id_item.setToolTip(f"Validation ID: {vid}\nWorkflow Priority: {wf_phase}")
+        table.setSortingEnabled(True)
+
+        combo_sort.setItemText(0, "Sort: Default (Custom)" if new_order else "Sort: Default")
+        combo_sort.setCurrentIndex(0)
+        table.sortItems(7, Qt.AscendingOrder)
 
     def _create_summary_tab(
         self,
@@ -4173,9 +4723,10 @@ class CbmsmvDialog(QDialog):
         """)
         filter_bar.addWidget(combo_cat_filter)
 
-        # 4. Quick Sort Helper Combo
+        # 4. Quick Sort Helper Combo + Customize Order Button
+        custom_rule_order = self._load_custom_rule_order()
         combo_sort = QComboBox()
-        combo_sort.addItem("Sort: Default", (7, Qt.AscendingOrder))
+        combo_sort.addItem("Sort: Default (Custom)" if custom_rule_order else "Sort: Default", (7, Qt.AscendingOrder))
         combo_sort.addItem("Sort: Remaining Flags (High → Low)", (5, Qt.DescendingOrder))
         combo_sort.addItem("Sort: Remaining Flags (Low → High)", (5, Qt.AscendingOrder))
         combo_sort.addItem("Sort: Status (Flagged First)", (0, Qt.AscendingOrder))
@@ -4203,6 +4754,30 @@ class CbmsmvDialog(QDialog):
             }}
         """)
         filter_bar.addWidget(combo_sort)
+
+        btn_customize_sort = QToolButton()
+        btn_customize_sort.setText("Customize Order")
+        btn_customize_sort.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        btn_customize_sort.setCursor(Qt.PointingHandCursor)
+        sort_cfg_icon = QgsApplication.getThemeIcon("mActionOptions.svg")
+        if not sort_cfg_icon.isNull():
+            btn_customize_sort.setIcon(sort_cfg_icon)
+            btn_customize_sort.setIconSize(QSize(14, 14))
+        btn_customize_sort.setToolTip("Customize the Default rule sort order (drag & drop, saved across sessions)")
+        btn_customize_sort.setStyleSheet(f"""
+            QToolButton {{
+                border: 1px solid {colors['border']};
+                border-radius: 4px;
+                padding: 4px 8px;
+                background-color: {colors['surface_bg']};
+                color: {colors['text_primary']};
+                font-size: 11px;
+            }}
+            QToolButton:hover {{
+                border-color: {colors['border_focus']};
+            }}
+        """)
+        filter_bar.addWidget(btn_customize_sort)
 
         # 5. Visible count label
         lbl_visible_count = QLabel(f"Showing {total_rules} of {total_rules} rules")
@@ -4253,6 +4828,7 @@ class CbmsmvDialog(QDialog):
                 item.get("id", ""),
                 flags=item.get("features_flagged", 0),
                 status=item.get("status", ""),
+                custom_order=custom_rule_order or None,
             )[0]
         )
 
@@ -4265,7 +4841,9 @@ class CbmsmvDialog(QDialog):
             has_layer = val_id in result_layers
 
             # Workflow rank & phase label for dependency-based sorting
-            wf_rank, wf_phase = get_rule_workflow_info(val_id, flags=flags, status=status)
+            wf_rank, wf_phase = get_rule_workflow_info(
+                val_id, flags=flags, status=status, custom_order=custom_rule_order or None
+            )
 
             # 0. Status Badge
             if flags > 0:
@@ -4429,6 +5007,9 @@ class CbmsmvDialog(QDialog):
                     table.sortItems(col, order)
 
         combo_sort.currentIndexChanged.connect(_on_sort_changed)
+        btn_customize_sort.clicked.connect(
+            lambda: self._open_custom_sort_order_dialog(execution_summary, table, combo_sort)
+        )
 
         # Connect cell click and double-click to jump to tab
         def _on_summary_cell_clicked(row, col):
@@ -4627,28 +5208,39 @@ class CbmsmvDialog(QDialog):
 
         rule_suggested_fixes = resolve_suggested_fixes(rule.get("suggested_fixes") if rule else None)
 
-        concat_ic = QgsApplication.getThemeIcon("mActionCalculateField.svg")
-        del_icon_menu = QgsApplication.getThemeIcon("mActionDeleteSelected.svg")
-        geom_ic = QgsApplication.getThemeIcon("mActionCapturePoint.svg")
-        dup_ic = QgsApplication.getThemeIcon("mActionDeleteSelected.svg")
-        concat_bsn_ic = QgsApplication.getThemeIcon("mActionCalculateField.svg")
-        copy_geom_ic = QgsApplication.getThemeIcon("mActionEditCopy.svg")
-        update_coord_ic = QgsApplication.getThemeIcon("mActionCalculateField.svg")
-        update_geom_ic = QgsApplication.getThemeIcon("mActionMoveFeaturePoint.svg")
-        if update_geom_ic.isNull():
-            update_geom_ic = QgsApplication.getThemeIcon("mActionCapturePoint.svg")
+        icons_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "icons"))
+
+        def _load_fix_icon(filename: str, fallback_theme: str) -> QIcon:
+            svg_path = os.path.join(icons_dir, filename)
+            if os.path.exists(svg_path):
+                ic_obj = QIcon(svg_path)
+                if not ic_obj.isNull():
+                    return ic_obj
+            return QgsApplication.getThemeIcon(fallback_theme)
+
+        # Standardized icons by target dataset:
+        #   Map (Green)           -> GeoJSON layer changes
+        #   Data (Blue)           -> CSV datafile changes
+        #   Map + Data (Split)    -> GeoJSON or CSV depending on chosen column
+        #   Delete (Red)          -> Exception: Delete / Deduplicate
+        #   Justification (Amber) -> Exception: Add Justification
+        map_fix_ic = _load_fix_icon("fix_map.svg", "mActionCapturePoint.svg")
+        data_fix_ic = _load_fix_icon("fix_data.svg", "mActionShowTable.svg")
+        both_fix_ic = _load_fix_icon("fix_both.svg", "mActionCalculateField.svg")
+        del_fix_ic = _load_fix_icon("fix_delete.svg", "mActionDeleteSelected.svg")
+        just_fix_ic = _load_fix_icon("fix_justification.svg", "mActionEditCopy.svg")
 
         actions_catalog = [
-            ("concatenate_ea_geocode", "Concatenate the ea_geocode", concat_ic),
-            ("delete_selected_features", "Delete selected features", del_icon_menu),
-            ("generate_point_geometry", "Generate point geometry", geom_ic),
-            ("deduplicate_features", "Delete duplicate features (retain one)", dup_ic),
-            ("concatenate_bsn_geoid", "Concatenate the bsn_geoid", concat_bsn_ic),
-            ("copy_geometry_to_coordinates", "Copy the geometry and paste it into the longitude and latitude columns", copy_geom_ic),
-            ("update_datafiles_coordinates", "Update Datafile's Coordinates", update_coord_ic),
-            ("update_point_geometry", "Update point geometry using sf_longitude and sf_latitude", update_geom_ic),
-            ("update_values_by_expression", "Update Values by Expression", update_coord_ic),
-            ("add_justification", "Add Justification", copy_geom_ic),
+            ("concatenate_ea_geocode", "Concatenate the ea_geocode", map_fix_ic),
+            ("delete_selected_features", "Delete selected features", del_fix_ic),
+            ("generate_point_geometry", "Generate point geometry", map_fix_ic),
+            ("deduplicate_features", "Delete duplicate features (retain one)", del_fix_ic),
+            ("concatenate_bsn_geoid", "Concatenate the bsn_geoid", map_fix_ic),
+            ("copy_geometry_to_coordinates", "Copy the geometry and paste it into the longitude and latitude columns", map_fix_ic),
+            ("update_datafiles_coordinates", "Update Datafile's Coordinates", data_fix_ic),
+            ("update_point_geometry", "Update point geometry using sf_longitude and sf_latitude", map_fix_ic),
+            ("update_values_by_expression", "Update Values by Expression", both_fix_ic),
+            ("add_justification", "Add Justification", just_fix_ic),
         ]
 
         suggested_entries = []
@@ -7968,6 +8560,7 @@ class CbmsmvDialog(QDialog):
         if not item0:
             return
         target_fid = item0.data(Qt.UserRole)
+        sf_fid = item0.data(Qt.UserRole + 6)
         map_uuid = item0.data(Qt.UserRole + 1)
         err_fid = item0.data(Qt.UserRole + 3)
 
@@ -7979,27 +8572,61 @@ class CbmsmvDialog(QDialog):
 
         feat = None
         if target_layer == main_layer:
-            feat = self._find_main_feature(main_layer, fid=target_fid, map_uuid=map_uuid)
-        if not feat and layer and layer.isValid() and err_fid is not None:
+            # Zoom by sf_fid when available; otherwise (CSV-only outputs without sf_fid) match strictly by map_uuid
+            feat = self._find_main_feature(main_layer, fid=sf_fid, map_uuid=map_uuid)
+            if not feat:
+                try:
+                    main_layer.removeSelection()
+                except Exception:
+                    pass
+                if layer and layer.isValid() and layer.isSpatial() and err_fid is not None:
+                    target_layer = layer
+                    feat = layer.getFeature(int(err_fid))
+                else:
+                    uuid_info = f" (UUID: {map_uuid})" if map_uuid else ""
+                    msg = f"No matching point found in '{main_layer.name()}' for FID #{target_fid}{uuid_info}"
+                    self.lbl_footer_status.setText(msg)
+                    QMessageBox.information(
+                        self,
+                        "Point Not Found",
+                        f"{msg}.\n\nCannot zoom to its location.",
+                    )
+                    return
+        elif layer and layer.isValid() and err_fid is not None:
             feat = layer.getFeature(int(err_fid))
+
+        if not feat or not feat.isValid():
+            QMessageBox.information(
+                self,
+                "Point Not Found",
+                f"Could not find a matching point for FID #{target_fid} to zoom to.",
+            )
+            return
 
         if feat and feat.isValid():
             self._preview_last_row_ctx = (layer, table, row)
+            has_geom = target_layer.isSpatial() and feat.hasGeometry() and not feat.geometry().isEmpty()
+            if not has_geom:
+                msg = f"Record FID #{sf_fid if sf_fid is not None else target_fid} has no valid geometry to zoom to."
+                self.lbl_footer_status.setText(msg)
+                QMessageBox.information(self, "Cannot Zoom to Point", msg)
+                return
+
             if self._is_builtin_map_view_visible():
                 self._schedule_feature_preview(target_layer, feat)
-                self.lbl_footer_status.setText(f"Focused feature FID #{target_fid} in Map View")
+                self.lbl_footer_status.setText(f"Focused feature FID #{sf_fid if sf_fid is not None else target_fid} in Map View")
                 return
 
             if not self.iface:
                 return
             try:
-                canvas = self.iface.mapCanvas()
                 self.iface.setActiveLayer(target_layer)
                 target_layer.selectByIds([feat.id()])
                 if target_layer.isSpatial():
                     self._zoom_main_canvas_to_feature(target_layer, feat)
-                    canvas.flashFeatureIds(target_layer, [feat.id()])
-                self.lbl_footer_status.setText(f"Zoomed to feature FID #{target_fid} in '{target_layer.name()}'")
+                self.lbl_footer_status.setText(
+                    f"Zoomed to feature FID #{sf_fid if sf_fid is not None else target_fid} in '{target_layer.name()}'"
+                )
             except Exception as exc:
                 self.lbl_footer_status.setText(f"Could not zoom to feature: {exc}")
 

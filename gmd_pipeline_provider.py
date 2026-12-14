@@ -53,6 +53,9 @@ from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_barangay_code_invalid import mv_202
 from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_ean_code_invalid import mv_2027_hp_4c_1101_ean_code_invalid
 from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_bsn_code_invalid import mv_2027_hp_4c_1101_bsn_code_invalid
 from .gmd_scripts.cbms_mv.mv_2027_hp_4c_1101_geom_invalid import mv_2027_hp_4c_1101_geom_invalid
+from .gmd_scripts.cbms_mv.mv_2027_hp_1b_1101_o01_building_type__invalid import mv_2027_hp_1b_1101_o01_building_type__invalid
+from .gmd_scripts.cbms_mv.mv_2027_hp_1b_1101_bsn_geoid__invalid import mv_2027_hp_1b_1101_bsn_geoid__invalid
+from .gmd_scripts.cbms_mv.mv_2027_hp_1b_1101_o03_roof__invalid import mv_2027_hp_1b_1101_o03_roof__invalid
 #from .gmd_scripts.gsheet_csv import
 
 class GmdPipelineProvider(QgsProcessingProvider):
@@ -116,6 +119,9 @@ class GmdPipelineProvider(QgsProcessingProvider):
         self.addAlgorithm(mv_2027_hp_4c_1101_ean_code_invalid())
         self.addAlgorithm(mv_2027_hp_4c_1101_bsn_code_invalid())
         self.addAlgorithm(mv_2027_hp_4c_1101_geom_invalid())
+        self.addAlgorithm(mv_2027_hp_1b_1101_o01_building_type__invalid())
+        self.addAlgorithm(mv_2027_hp_1b_1101_bsn_geoid__invalid())
+        self.addAlgorithm(mv_2027_hp_1b_1101_o03_roof__invalid())
 
     def id(self):
         return 'gmd_pipeline'

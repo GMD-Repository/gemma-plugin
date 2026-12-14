@@ -12,40 +12,46 @@ import re
 CBMS_MV_RULE_TARGET_FIELDS: Dict[str, List[str]] = {}
 
 # Canonical Fix Actions Registry for 2027 CBMS Map Validation
+# Standardized icon indicator by target dataset:
+#   - fix_map.svg           : applies primarily to GeoJSON map layer
+#   - fix_data.svg          : applies primarily to CSV datafile
+#   - fix_both.svg          : applies to GeoJSON or CSV depending on chosen column
+#   - fix_delete.svg        : exception — soft-delete / deduplicate actions
+#   - fix_justification.svg : exception — justification note action
 CBMS_MV_FIX_ACTIONS: Dict[str, Dict[str, Any]] = {
     "concatenate_ea_geocode": {
         "label": "Concatenate the ea_geocode",
-        "icon": "mActionCalculateField.svg",
+        "icon": "fix_map.svg",
         "aliases": ["concat_ea_geocode", "ea_geocode"],
     },
     "concatenate_bsn_geoid": {
         "label": "Concatenate the bsn_geoid",
-        "icon": "mActionCalculateField.svg",
+        "icon": "fix_map.svg",
         "aliases": ["concat_bsn_geoid", "bsn_geoid"],
     },
     "generate_point_geometry": {
         "label": "Generate point geometry",
-        "icon": "mActionAddPtSymbol.svg",
+        "icon": "fix_map.svg",
         "aliases": ["generate_point", "point_geometry", "create_point_geometry"],
     },
     "deduplicate_features": {
         "label": "Deduplicate features",
-        "icon": "mActionFilter2.svg",
+        "icon": "fix_delete.svg",
         "aliases": ["deduplicate", "dedup_features"],
     },
     "copy_geometry_to_coordinates": {
         "label": "Copy geometry to coordinate fields",
-        "icon": "mActionCapturePoint.svg",
+        "icon": "fix_map.svg",
         "aliases": ["copy_geometry", "copy_geom_to_coords", "geometry_to_coordinates"],
     },
     "update_datafiles_coordinates": {
         "label": "Update datafile's coordinates",
-        "icon": "mActionCalculateField.svg",
+        "icon": "fix_data.svg",
         "aliases": ["update_datafile_coordinates", "update_coordinates", "datafile_coordinates"],
     },
     "update_point_geometry": {
         "label": "Update point geometry using sf_longitude and sf_latitude",
-        "icon": "mActionMoveVertex.svg",
+        "icon": "fix_map.svg",
         "aliases": [
             "update_point_geometry_using_sf_longitude_and_sf_latitude",
             "update_geometry_using_sf_longitude_and_sf_latitude",
@@ -54,12 +60,12 @@ CBMS_MV_FIX_ACTIONS: Dict[str, Dict[str, Any]] = {
     },
     "delete_selected_features": {
         "label": "Delete Selected Feature(s)",
-        "icon": "mActionDeleteSelectedFeatures.svg",
+        "icon": "fix_delete.svg",
         "aliases": ["delete_features", "delete_selected", "soft_delete"],
     },
     "update_values_by_expression": {
         "label": "Update Values by Expression",
-        "icon": "mActionCalculateField.svg",
+        "icon": "fix_both.svg",
         "aliases": [
             "update_by_expression",
             "expression_update",
@@ -68,7 +74,7 @@ CBMS_MV_FIX_ACTIONS: Dict[str, Dict[str, Any]] = {
     },
     "add_justification": {
         "label": "Add Justification",
-        "icon": "mActionEditNote.svg",
+        "icon": "fix_justification.svg",
         "aliases": ["justify", "justify_features", "justify_cluster"],
     },
 }
@@ -267,16 +273,25 @@ _WORKFLOW_RULE_ORDER: Dict[str, Tuple[int, str]] = {
     # Phase 7: Cross-Dataset Sync (GeoJSON <-> Form 2 CSV)
     "mv_2027_hp_1a_1101_map_uuid__invalid": (220, "Phase 7: Cross-Dataset Sync"),
     "mv_2027_hp_1b_1101_longitude__invalid": (230, "Phase 7: Cross-Dataset Sync"),
+    "mv_2027_hp_1b_1101_bsn_geoid__invalid": (232, "Phase 7: Cross-Dataset Sync"),
+    "mv_2027_hp_1b_1101_o01_building_type__invalid": (234, "Phase 7: Cross-Dataset Sync"),
+    "mv_2027_hp_1b_1101_o03_roof__invalid": (236, "Phase 7: Cross-Dataset Sync"),
     # Phase 8: Reference Layer Final Audit
     "mv_2027_hp_4a_map_uuid__invalid": (240, "Phase 8: Reference Layer Audit"),
     "mv_2027_hp_4a_bsn_geoid__invalid": (250, "Phase 8: Reference Layer Audit"),
 }
 
 
-def get_rule_workflow_info(val_id: str, flags: int = 0, status: str = "") -> Tuple[int, str]:
+def get_rule_workflow_info(
+    val_id: str,
+    flags: int = 0,
+    status: str = "",
+    custom_order: Optional[List[str]] = None,
+) -> Tuple[int, str]:
     """
     Return (sort_rank, phase_label) for a map validation rule.
-    Follows the 8-phase dependency resolution pipeline to minimize error loops:
+    Uses `custom_order` (user-defined list of rule IDs) when provided; otherwise
+    follows the built-in 8-phase dependency resolution pipeline:
       Phase 1: Cleanup & Deduplication
       Phase 2: Missing Links & Geometries
       Phase 3: Atomic Geographic Codes
@@ -287,28 +302,42 @@ def get_rule_workflow_info(val_id: str, flags: int = 0, status: str = "") -> Tup
       Phase 8: Reference Layer Final Audit
 
     Strict Flagged-First sorting:
-      1. All flagged rules across Phases 1 -> 8 appear at the top.
+      1. All flagged rules appear at the top.
       2. Execution errors (if any) follow flagged rules.
-      3. Clean checks (flags == 0) are placed at the bottom, still ordered by Phase 1 -> 8.
+      3. Clean checks (flags == 0) are placed at the bottom.
     """
     clean_id = str(val_id).strip().lower()
 
-    if clean_id in _WORKFLOW_RULE_ORDER:
-        order_idx, phase_label = _WORKFLOW_RULE_ORDER[clean_id]
-    elif "remarks" in clean_id or "duplicate" in clean_id or "deduplicate" in clean_id:
-        order_idx, phase_label = 35, "Phase 1: Cleanup & Deduplication"
-    elif "missing" in clean_id and ("map_uuid" in clean_id or "geom" in clean_id):
-        order_idx, phase_label = 65, "Phase 2: Missing Links & Geometries"
-    elif any(k in clean_id for k in ("region_code", "province_code", "city_mun_code", "barangay_code", "ean_code", "bsn_code")):
-        order_idx, phase_label = 125, "Phase 3: Atomic Geographic Codes"
-    elif any(k in clean_id for k in ("ea_geocode", "bsn_geoid", "geocode")):
-        order_idx, phase_label = 145, "Phase 4: Composite Geocodes & BSN GEOID"
-    elif "geom" in clean_id:
-        order_idx, phase_label = 185, "Phase 5: Geometry Position & Placement"
-    elif any(k in clean_id for k in ("longitude", "latitude", "coord")):
-        order_idx, phase_label = 215, "Phase 6: Sync GeoJSON Coordinates"
+    custom_lookup: Dict[str, int] = {}
+    if custom_order:
+        for idx, cid in enumerate(custom_order):
+            c_clean = str(cid).strip().lower()
+            if c_clean and c_clean not in custom_lookup:
+                custom_lookup[c_clean] = idx + 1
+
+    if clean_id in custom_lookup:
+        pos = custom_lookup[clean_id]
+        order_idx = pos
+        phase_label = f"Custom Order (#{pos})"
     else:
-        order_idx, phase_label = 290, "Phase 9: Other Checks"
+        custom_offset = len(custom_lookup) + 10 if custom_lookup else 0
+        if clean_id in _WORKFLOW_RULE_ORDER:
+            order_idx, phase_label = _WORKFLOW_RULE_ORDER[clean_id]
+        elif "remarks" in clean_id or "duplicate" in clean_id or "deduplicate" in clean_id:
+            order_idx, phase_label = 35, "Phase 1: Cleanup & Deduplication"
+        elif "missing" in clean_id and ("map_uuid" in clean_id or "geom" in clean_id):
+            order_idx, phase_label = 65, "Phase 2: Missing Links & Geometries"
+        elif any(k in clean_id for k in ("region_code", "province_code", "city_mun_code", "barangay_code", "ean_code", "bsn_code")):
+            order_idx, phase_label = 125, "Phase 3: Atomic Geographic Codes"
+        elif any(k in clean_id for k in ("ea_geocode", "bsn_geoid", "geocode")):
+            order_idx, phase_label = 145, "Phase 4: Composite Geocodes & BSN GEOID"
+        elif "geom" in clean_id:
+            order_idx, phase_label = 185, "Phase 5: Geometry Position & Placement"
+        elif any(k in clean_id for k in ("longitude", "latitude", "coord")):
+            order_idx, phase_label = 215, "Phase 6: Sync GeoJSON Coordinates"
+        else:
+            order_idx, phase_label = 290, "Phase 9: Other Checks"
+        order_idx += custom_offset
 
     is_error = str(status).strip().lower().startswith(("error", "failed"))
     if flags > 0:
