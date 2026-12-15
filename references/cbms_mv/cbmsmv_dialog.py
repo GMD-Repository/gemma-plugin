@@ -12,10 +12,15 @@ Algorithms are dynamically discovered from gmd_scripts/cbms_mv.
 """
 
 import os
+import re
 import sys
 import ast
 import json
 import csv
+import time
+import getpass
+import platform
+import traceback
 import datetime
 import tempfile
 from typing import Optional, List, Dict, Any, Tuple, Callable
@@ -4615,7 +4620,7 @@ class CbmsmvDialog(QDialog):
         self._create_kpi_card(kpi_row, "Rules Tested", str(total_rules), kpi_colors["tested"], on_click=lambda: combo_filter.setCurrentIndex(0))
         self._create_kpi_card(kpi_row, "Passed (Clean)", str(clean_rules), kpi_colors["passed"], on_click=lambda: combo_filter.setCurrentIndex(2))
         self._create_kpi_card(kpi_row, "Rules Flagged", str(flagged_rules), kpi_colors["flagged"], on_click=lambda: combo_filter.setCurrentIndex(1))
-        self._create_kpi_card(kpi_row, "Total Issues", f"{total_flags:,}", kpi_colors["total"], on_click=lambda: combo_sort.setCurrentIndex(1))
+        self._create_kpi_card(kpi_row, "Total Inconsistencies", f"{total_flags:,}", kpi_colors["total"], on_click=lambda: combo_sort.setCurrentIndex(1))
 
         layout.addLayout(kpi_row)
 
@@ -4797,7 +4802,7 @@ class CbmsmvDialog(QDialog):
             "Validation ID",
             "Validation Check Name",
             "Description",
-            "Issues Flagged",
+            "Inconsistencies Flagged",
             "Action",
             "Workflow Rank",
         ])
@@ -9546,7 +9551,7 @@ class CbmsmvDialog(QDialog):
         #self.chk_group_layers.setChecked(False)
         #vbox_output.addWidget(self.chk_group_layers)
 
-        self.chk_summary_report = QCheckBox("Generate validation audit report (JSON && Summary CSV)")
+        self.chk_summary_report = QCheckBox("Generate daily validation audit report (JSONL && Summary CSV)")
         self.chk_summary_report.setChecked(True)
         vbox_output.addWidget(self.chk_summary_report)
 
@@ -10090,7 +10095,7 @@ class CbmsmvDialog(QDialog):
         kpi_layout.setSpacing(10)
 
         self.lbl_kpi_rules = self._create_kpi_card(kpi_layout, "Rules Queued", "0", colors["title"])
-        self.lbl_kpi_flagged = self._create_kpi_card(kpi_layout, "Issues Flagged", "0", colors["danger_text"])
+        self.lbl_kpi_flagged = self._create_kpi_card(kpi_layout, "Inconsistencies Flagged", "0", colors["danger_text"])
         self.lbl_kpi_layers = self._create_kpi_card(kpi_layout, "Result Layers", "0", colors["success_text"])
 
         layout.addLayout(kpi_layout)
@@ -10959,8 +10964,6 @@ class CbmsmvDialog(QDialog):
                         proj.addMapLayer(blayer, False)
                         inputs_group.addLayer(blayer)
                         loaded_count += 1
-
-                if loaded_count > 0:
                     self._log_success(f"Successfully loaded {loaded_count} Base Layer(s) into group '{group_name}'.")
                 else:
                     self._log_error(f"Could not load any valid sublayers from Base Layers GPKG: {base_path}")
@@ -11090,6 +11093,167 @@ class CbmsmvDialog(QDialog):
                 self._log_warning(f"Failed to load online Google Satellite (XYZ): {e}")
 
     # -----------------------------------------------------------------------
+    # Lightweight Audit & Session Metadata Helpers
+    # -----------------------------------------------------------------------
+    def _get_plugin_version(self) -> str:
+        """Read plugin version from metadata.txt (cached on instance)."""
+        cached = getattr(self, "_cached_plugin_version", None)
+        if cached is not None:
+            return cached
+        version = "unknown"
+        try:
+            meta_path = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", "..", "metadata.txt")
+            )
+            if os.path.exists(meta_path):
+                with open(meta_path, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.strip().lower().startswith("version="):
+                            version = line.split("=", 1)[1].strip()
+                            break
+        except Exception:
+            pass
+        self._cached_plugin_version = version
+        return version
+
+    @staticmethod
+    def _collect_file_meta(path: str) -> Optional[Dict[str, Any]]:
+        """Collect lightweight OS stat metadata (size and modified timestamp) for a file."""
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            st = os.stat(path)
+            return {
+                "path": path,
+                "filename": os.path.basename(path),
+                "size_bytes": st.st_size,
+                "modified_at": datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+            }
+        except Exception:
+            return {"path": path, "filename": os.path.basename(path)}
+
+    @staticmethod
+    def _count_csv_rows_fast(csv_path: str) -> Optional[int]:
+        """Fast binary-chunk line count for CSV files (excludes header row)."""
+        try:
+            newline_count = 0
+            last_byte = b""
+            with open(csv_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    newline_count += chunk.count(b"\n")
+                    last_byte = chunk[-1:]
+            if newline_count == 0 and not last_byte:
+                return 0
+            total_lines = newline_count + (0 if last_byte == b"\n" else 1)
+            return max(0, total_lines - 1)
+        except Exception:
+            return None
+
+    def _collect_dataset_stats(
+        self,
+        form2_path: str,
+        points_path: str,
+        base_path: str,
+        satellite_path: str = "",
+    ) -> Dict[str, Any]:
+        """Collect lightweight dataset counts and geographic scope for audit logs."""
+        form2_meta = self._collect_file_meta(form2_path) or {}
+        if form2_path and os.path.exists(form2_path):
+            ext = os.path.splitext(form2_path)[1].lower()
+            form2_meta["format"] = ext.lstrip(".") or "unknown"
+            if ext == ".csv":
+                form2_meta["row_count"] = self._count_csv_rows_fast(form2_path)
+            elif ext == ".json":
+                try:
+                    if os.path.getsize(form2_path) <= 50 * 1024 * 1024:
+                        with open(form2_path, "r", encoding="utf-8") as fh:
+                            parsed = json.load(fh)
+                        if isinstance(parsed, list):
+                            form2_meta["row_count"] = len(parsed)
+                        elif isinstance(parsed, dict):
+                            for key in ("data", "records", "features", "rows"):
+                                if isinstance(parsed.get(key), list):
+                                    form2_meta["row_count"] = len(parsed[key])
+                                    break
+                except Exception:
+                    pass
+
+        points_meta = self._collect_file_meta(points_path) or {}
+        if points_path and os.path.exists(points_path):
+            try:
+                lyr = QgsVectorLayer(points_path, "_cbms_mv_audit_pts", "ogr")
+                if lyr.isValid():
+                    field_names = [f.name() for f in lyr.fields()]
+                    lower_map = {n.lower(): idx for idx, n in enumerate(field_names)}
+                    del_idx = lower_map.get("is_deleted", lower_map.get("sf_is_deleted"))
+                    ea_idx = lower_map.get("ea_geocode", lower_map.get("sf_ea_geocode"))
+
+                    subset_indices = [idx for idx in (del_idx, ea_idx) if idx is not None]
+                    req = QgsFeatureRequest()
+                    req.setFlags(QgsFeatureRequest.NoGeometry)
+                    req.setSubsetOfAttributes(subset_indices)
+
+                    total_pts = 0
+                    deleted_pts = 0
+                    ea_set = set()
+                    for feat in lyr.getFeatures(req):
+                        total_pts += 1
+                        if del_idx is not None:
+                            dv = feat[del_idx]
+                            if dv is True or (
+                                dv is not None
+                                and dv != NULL
+                                and str(dv).strip().lower() in ("true", "1", "t", "yes", "deleted")
+                            ):
+                                deleted_pts += 1
+                        if ea_idx is not None:
+                            ev = feat[ea_idx]
+                            if ev is not None and ev != NULL:
+                                es = str(ev).strip()
+                                if es and es.lower() not in ("null", "none", "nan"):
+                                    ea_set.add(es)
+
+                    points_meta["total_features"] = total_pts
+                    points_meta["deleted_features"] = deleted_pts
+                    points_meta["active_features"] = max(0, total_pts - deleted_pts)
+                    points_meta["ea_geocode_count"] = len(ea_set)
+                    sorted_eas = sorted(ea_set)
+                    points_meta["ea_geocodes"] = sorted_eas[:50]
+                    if len(sorted_eas) > 50:
+                        points_meta["ea_geocodes_truncated"] = True
+            except Exception:
+                pass
+
+        base_meta = self._collect_file_meta(base_path)
+        if base_meta is not None:
+            sublayer_counts: Dict[str, int] = {}
+            try:
+                for sub_uri, sub_name in self._discover_gpkg_sublayer_uris_and_names(base_path):
+                    bl = QgsVectorLayer(sub_uri, sub_name, "ogr")
+                    if bl.isValid():
+                        sublayer_counts[sub_name] = bl.featureCount()
+            except Exception:
+                pass
+            base_meta["sublayers"] = sublayer_counts
+
+        if satellite_path and os.path.exists(satellite_path):
+            sat_source = satellite_path
+        elif hasattr(self, "chk_use_google_sat") and self.chk_use_google_sat.isChecked():
+            sat_source = "Google Satellite (Online XYZ)"
+        else:
+            sat_source = None
+
+        return {
+            "form2": form2_meta,
+            "points": points_meta,
+            "base_layers": base_meta,
+            "satellite": sat_source,
+        }
+
+    # -----------------------------------------------------------------------
     # Execution Logic: Iterating Selected Algorithms
     # -----------------------------------------------------------------------
     def run_validation(
@@ -11195,6 +11359,7 @@ class CbmsmvDialog(QDialog):
             return
 
         # 3. Check Base Layer dependency
+        skipped_rules_base: List[str] = []
         rules_requiring_base = [r for r in selected_rules if r["has_base"]]
         if rules_requiring_base and (not base_path or not os.path.exists(base_path)):
             if not auto_rerun:
@@ -11212,6 +11377,7 @@ class CbmsmvDialog(QDialog):
                     self._switch_to_config(0)
                     return
 
+            skipped_rules_base = [r["id"] for r in rules_requiring_base]
             selected_rules = [r for r in selected_rules if not r["has_base"]]
             if not selected_rules:
                 if not auto_rerun:
@@ -11224,6 +11390,18 @@ class CbmsmvDialog(QDialog):
                 return
 
         # 4. Switch to Execution Logs tab and initialize session
+        session_started_dt = datetime.datetime.now()
+        session_t0 = time.perf_counter()
+        plugin_version = self._get_plugin_version()
+        qgis_version = getattr(Qgis, "QGIS_VERSION", "unknown")
+        try:
+            current_user = getpass.getuser()
+        except Exception:
+            current_user = os.environ.get("USERNAME") or os.environ.get("USER") or "unknown"
+        machine_name = platform.node() or "unknown"
+        run_mode = "auto_rerun" if auto_rerun else "manual"
+        unchecked_rules_count = max(0, len(self._rules) - len(selected_rules) - len(skipped_rules_base))
+
         self._switch_to_config(2)
         self.btn_run.setEnabled(False)
         self.progress_bar.setValue(0)
@@ -11234,12 +11412,34 @@ class CbmsmvDialog(QDialog):
         )
         self.lbl_progress_status.setText("Status: Initializing validation session...")
 
+        dataset_stats = self._collect_dataset_stats(form2_path, points_path, base_path, satellite_path)
+        form2_ext = os.path.splitext(form2_path)[1].lower() or ".csv"
+        f2_rows = dataset_stats["form2"].get("row_count")
+        pts_total = dataset_stats["points"].get("total_features")
+        pts_active = dataset_stats["points"].get("active_features")
+        pts_deleted = dataset_stats["points"].get("deleted_features")
+        ea_count = dataset_stats["points"].get("ea_geocode_count")
+
         self._log_step("INIT", "=== 2027 CBMS Form 2 Map Validation Session Started ===")
-        self._log_info(f"Form 2 Data File (.json)    : {form2_path}")
-        self._log_info(f"Geotagged Points (.geojson) : {points_path}")
+        self._log_info(f"Environment                 : GEMMA v{plugin_version} | QGIS {qgis_version} | {current_user}@{machine_name}")
+        self._log_info(f"Run Mode                    : {'Auto Re-run' if auto_rerun else 'Manual'}{f' (after resolving {resolved_val_id})' if resolved_val_id else ''}")
+        self._log_info(f"Form 2 Data File ({form2_ext})  : {form2_path}{f' ({f2_rows:,} rows)' if f2_rows is not None else ''}")
+        self._log_info(
+            f"Geotagged Points (.geojson) : {points_path}"
+            + (
+                f" ({pts_total:,} total | {pts_active:,} active | {pts_deleted:,} deleted | {ea_count:,} EA(s))"
+                if pts_total is not None
+                else ""
+            )
+        )
         self._log_info(f"Base Layers (.gpkg)         : {base_path if base_path else '(None provided)'}")
+        self._log_info(f"Satellite Imagery           : {dataset_stats.get('satellite') or '(None)'}")
         self._log_info(f"Destination                 : {'In-Memory Layers' if self.radio_memory.isChecked() else self.file_widget_gpkg.filePath()}")
-        self._log_info(f"Queued Validation Algorithms: {len(selected_rules)}")
+        self._log_info(
+            f"Queued Validation Algorithms: {len(selected_rules)}"
+            + (f" ({len(skipped_rules_base)} skipped: missing Base Layer)" if skipped_rules_base else "")
+            + (f" ({unchecked_rules_count} unchecked)" if unchecked_rules_count else "")
+        )
 
         # Clear previous results
         self._result_layers.clear()
@@ -11272,6 +11472,9 @@ class CbmsmvDialog(QDialog):
         for i, rule in enumerate(selected_rules):
             val_id = rule["id"]
             check_name = rule["name"]
+            rule_category = rule.get("category") or get_rule_category(val_id)
+            _, rule_phase = get_rule_workflow_info(val_id, flags=1)
+            rule_t0 = time.perf_counter()
 
             pct = int((i / total_rules) * 100)
             self.progress_bar.setValue(pct)
@@ -11288,12 +11491,16 @@ class CbmsmvDialog(QDialog):
             alg = self._get_algorithm_instance(val_id)
 
             if not is_registered and not alg:
-                self._log_error(f"Failed to instantiate algorithm '{val_id}'. Skipping.")
+                rule_elapsed = round(time.perf_counter() - rule_t0, 3)
+                self._log_error(f"Failed to instantiate algorithm '{val_id}'. Skipping. ({rule_elapsed:.2f}s)")
                 execution_summary.append({
                     "id": val_id,
                     "name": check_name,
+                    "category": rule_category,
+                    "phase": rule_phase,
                     "status": "Failed (Could not load)",
                     "features_flagged": 0,
+                    "duration_sec": rule_elapsed,
                 })
                 continue
 
@@ -11327,12 +11534,20 @@ class CbmsmvDialog(QDialog):
             try:
                 result = processing.run(alg_target, params, context=self.context, feedback=feedback)
             except Exception as exc:
-                self._log_error(f"Execution error running '{val_id}': {exc}")
+                rule_elapsed = round(time.perf_counter() - rule_t0, 3)
+                tb_str = traceback.format_exc()
+                self._log_error(f"Execution error running '{val_id}' ({rule_elapsed:.2f}s): {exc}")
+                self._log_error(tb_str.strip())
+                QgsMessageLog.logMessage(f"CBMS MV execution error for '{val_id}':\n{tb_str}", "CBMS MV", Qgis.Critical)
                 execution_summary.append({
                     "id": val_id,
                     "name": check_name,
+                    "category": rule_category,
+                    "phase": rule_phase,
                     "status": f"Error: {exc}",
                     "features_flagged": 0,
+                    "duration_sec": rule_elapsed,
+                    "error_traceback": tb_str,
                 })
                 continue
 
@@ -11355,12 +11570,14 @@ class CbmsmvDialog(QDialog):
                     if not out_layer and os.path.exists(out_dest):
                         out_layer = QgsVectorLayer(out_dest, val_id, "ogr")
 
+            rule_elapsed = round(time.perf_counter() - rule_t0, 3)
+
             if out_layer and out_layer.isValid():
                 flagged_count = self._count_layer_flagged_features(val_id, out_layer)
                 total_flagged_issues += flagged_count
 
                 if flagged_count > 0:
-                    self._log_warning(f"'{val_id}' completed: {flagged_count:,} issue(s) flagged.")
+                    self._log_warning(f"'{val_id}' completed in {rule_elapsed:.2f}s: {flagged_count:,} issue(s) flagged.")
                     total_output_layers += 1
 
                     # Register in result layers dictionary for the Results Workspace tabs
@@ -11391,7 +11608,7 @@ class CbmsmvDialog(QDialog):
                         else:
                             proj.addMapLayer(out_layer)
                 else:
-                    self._log_success(f"'{val_id}' completed: 0 issues flagged (Clean).")
+                    self._log_success(f"'{val_id}' completed in {rule_elapsed:.2f}s: 0 inconsistencies flagged (Clean).")
 
             # Check auxiliary output (e.g. remarks error summary)
             aux_dest = result.get("OUTPUT_ERRORS")
@@ -11429,8 +11646,11 @@ class CbmsmvDialog(QDialog):
             execution_summary.append({
                 "id": val_id,
                 "name": check_name,
+                "category": rule_category,
+                "phase": rule_phase,
                 "status": "Flagged" if flagged_count > 0 else "Passed",
                 "features_flagged": flagged_count,
+                "duration_sec": rule_elapsed,
             })
 
             # Update live KPIs
@@ -11438,14 +11658,26 @@ class CbmsmvDialog(QDialog):
             self.lbl_kpi_layers.setText(str(total_output_layers))
 
         # 7. Finalize execution session
+        session_finished_dt = datetime.datetime.now()
+        total_duration_sec = round(time.perf_counter() - session_t0, 3)
+        passed_count = sum(1 for s in execution_summary if s.get("status") == "Passed")
+        flagged_rules_count = sum(1 for s in execution_summary if s.get("status") == "Flagged")
+        error_count = sum(1 for s in execution_summary if str(s.get("status", "")).startswith(("Error", "Failed")))
+
         self.progress_bar.setValue(100)
         self._finish_process_progress("Validation complete!")
         self.lbl_progress_status.setText("Status: Validation complete!")
         self.btn_run.setEnabled(True)
 
         self._log_step("SUMMARY", "=== Validation Execution Finished ===")
-        self._log_info(f"Total Algorithms Executed : {len(execution_summary)}")
-        self._log_info(f"Total Issues Flagged      : {total_flagged_issues:,}")
+        self._log_info(f"Total Elapsed Time        : {total_duration_sec:.2f}s")
+        self._log_info(
+            f"Rules Executed            : {len(execution_summary)} "
+            f"(Passed: {passed_count} | Flagged: {flagged_rules_count} | Errors: {error_count}"
+            + (f" | Skipped: {len(skipped_rules_base)}" if skipped_rules_base else "")
+            + ")"
+        )
+        self._log_info(f"Total Inconsistencies Flagged      : {total_flagged_issues:,}")
         self._log_info(f"Generated Result Layers   : {total_output_layers}")
 
         # Populate Results Workspace and switch to it
@@ -11456,7 +11688,7 @@ class CbmsmvDialog(QDialog):
         getattr(self, "_update_save_discard_ui_state", lambda: None)()
         self._switch_to_results()
 
-        # Generate summary audit report file if selected
+        # Append daily per-dataset audit report files (JSONL and flattened Summary CSV) if selected
         if self.chk_summary_report.isChecked():
             report_dir = r"C:\PSA-GIS\UAT Logs"
             try:
@@ -11464,39 +11696,181 @@ class CbmsmvDialog(QDialog):
             except Exception:
                 report_dir = os.path.dirname(points_path) if points_path and os.path.exists(os.path.dirname(points_path)) else tempfile.gettempdir()
 
-            ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-            report_path = os.path.join(report_dir, f"cbms_mv_summary_{ts}.json")
-            csv_path = os.path.join(report_dir, f"cbms_mv_summary_{ts}.csv")
+            date_tag = session_finished_dt.strftime('%Y%m%d')
+            time_tag = session_finished_dt.strftime('%H%M%S')
+            raw_stem = os.path.splitext(os.path.basename(points_path or form2_path or ""))[0]
+            safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_stem).strip("_")[:40]
+            daily_tag = f"{safe_stem}_{date_tag}" if safe_stem else date_tag
+
+            jsonl_path = os.path.join(report_dir, f"cbms_mv_summary_{daily_tag}.jsonl")
+            csv_path = os.path.join(report_dir, f"cbms_mv_summary_{daily_tag}.csv")
+
+            run_started_str = session_started_dt.isoformat(timespec="seconds")
+            run_finished_str = session_finished_dt.isoformat(timespec="seconds")
+
+            audit_payload = {
+                "session_date": session_finished_dt.isoformat(),
+                "session_started_at": run_started_str,
+                "session_finished_at": run_finished_str,
+                "total_duration_sec": total_duration_sec,
+                "run_mode": run_mode,
+                "resolved_val_id": resolved_val_id,
+                "dataset": raw_stem,
+                "environment": {
+                    "plugin_version": plugin_version,
+                    "qgis_version": qgis_version,
+                    "user": current_user,
+                    "machine": machine_name,
+                },
+                "form2_data": form2_path,
+                "points_data": points_path,
+                "base_data": base_path,
+                "inputs": dataset_stats,
+                "total_algorithms_run": len(execution_summary),
+                "total_issues_flagged": total_flagged_issues,
+                "summary": {
+                    "total_algorithms_run": len(execution_summary),
+                    "passed_count": passed_count,
+                    "flagged_rules_count": flagged_rules_count,
+                    "error_count": error_count,
+                    "skipped_count": len(skipped_rules_base),
+                    "skipped_rules": skipped_rules_base,
+                    "unchecked_rules_count": unchecked_rules_count,
+                    "total_issues_flagged": total_flagged_issues,
+                    "generated_result_layers": total_output_layers,
+                },
+                "results": execution_summary,
+            }
+
+            # 1. Append single-line JSON record to daily JSONL
             try:
-                with open(report_path, "w", encoding="utf-8") as rf:
-                    json.dump({
-                        "session_date": datetime.datetime.now().isoformat(),
-                        "form2_data": form2_path,
-                        "points_data": points_path,
-                        "base_data": base_path,
-                        "total_algorithms_run": len(execution_summary),
-                        "total_issues_flagged": total_flagged_issues,
-                        "results": execution_summary,
-                    }, rf, indent=2)
-
-                with open(csv_path, "w", newline="", encoding="utf-8-sig") as cf:
-                    writer = csv.writer(cf)
-                    writer.writerow(["Check ID", "Check Name", "Status", "Flagged Count"])
-                    for row in execution_summary:
-                        writer.writerow([
-                            row.get("id", ""),
-                            row.get("name", ""),
-                            row.get("status", ""),
-                            row.get("features_flagged", 0),
-                        ])
-                    writer.writerow([])
-                    writer.writerow(["Total Checks Run", len(execution_summary)])
-                    writer.writerow(["Total Flagged Issues", total_flagged_issues])
-
-                self._log_success(f"Audit report saved to: {report_path}")
-                self._log_success(f"Summary CSV saved to: {csv_path}")
+                jsonl_line = json.dumps(audit_payload, ensure_ascii=False) + "\n"
+                try:
+                    with open(jsonl_path, "a", encoding="utf-8") as rf:
+                        rf.write(jsonl_line)
+                    self._log_success(f"Audit log appended to: {jsonl_path}")
+                except PermissionError:
+                    fallback_jsonl = os.path.join(
+                        report_dir, f"cbms_mv_summary_{daily_tag}_{time_tag}.jsonl"
+                    )
+                    with open(fallback_jsonl, "a", encoding="utf-8") as rf:
+                        rf.write(jsonl_line)
+                    self._log_warning(
+                        f"Daily JSONL was locked; saved run to spillover file: {fallback_jsonl}"
+                    )
             except Exception as r_exc:
-                self._log_warning(f"Could not write audit report file: {r_exc}")
+                self._log_warning(f"Could not write audit JSONL file: {r_exc}")
+
+            # 2. Append flattened tabular rows to daily Summary CSV
+            csv_headers = [
+                "Run Started",
+                "Run Finished",
+                "Run Mode",
+                "Dataset",
+                "Check ID",
+                "Check Name",
+                "Category",
+                "Phase",
+                "Status",
+                "Flagged Count",
+                "Duration (s)",
+                "Run Total Duration (s)",
+                "Run Total Flagged Issues",
+                "Form 2 Rows",
+                "Building Points Total",
+                "Building Points Active",
+                "Building Points Deleted",
+                "Distinct EA Geocodes",
+                "User",
+                "Machine",
+                "Plugin Version",
+                "QGIS Version",
+            ]
+            pts_total_val = pts_total if pts_total is not None else "N/A"
+            pts_active_val = pts_active if pts_active is not None else "N/A"
+            pts_deleted_val = pts_deleted if pts_deleted is not None else "N/A"
+            f2_rows_val = f2_rows if f2_rows is not None else "N/A"
+            ea_count_val = ea_count if ea_count is not None else "N/A"
+
+            csv_rows = []
+            for row in execution_summary:
+                csv_rows.append([
+                    run_started_str,
+                    run_finished_str,
+                    run_mode,
+                    raw_stem,
+                    row.get("id", ""),
+                    row.get("name", ""),
+                    row.get("category", ""),
+                    row.get("phase", ""),
+                    row.get("status", ""),
+                    row.get("features_flagged", 0),
+                    row.get("duration_sec", 0.0),
+                    total_duration_sec,
+                    total_flagged_issues,
+                    f2_rows_val,
+                    pts_total_val,
+                    pts_active_val,
+                    pts_deleted_val,
+                    ea_count_val,
+                    current_user,
+                    machine_name,
+                    plugin_version,
+                    qgis_version,
+                ])
+            if not csv_rows:
+                csv_rows.append([
+                    run_started_str,
+                    run_finished_str,
+                    run_mode,
+                    raw_stem,
+                    "",
+                    "",
+                    "",
+                    "",
+                    "No Checks Run",
+                    0,
+                    0.0,
+                    total_duration_sec,
+                    total_flagged_issues,
+                    f2_rows_val,
+                    pts_total_val,
+                    pts_active_val,
+                    pts_deleted_val,
+                    ea_count_val,
+                    current_user,
+                    machine_name,
+                    plugin_version,
+                    qgis_version,
+                ])
+
+            def _append_csv_rows(target_csv_path: str) -> None:
+                is_new = (
+                    (not os.path.exists(target_csv_path))
+                    or (os.path.getsize(target_csv_path) == 0)
+                )
+                mode = "w" if is_new else "a"
+                encoding = "utf-8-sig" if is_new else "utf-8"
+                with open(target_csv_path, mode, newline="", encoding=encoding) as cf:
+                    writer = csv.writer(cf)
+                    if is_new:
+                        writer.writerow(csv_headers)
+                    writer.writerows(csv_rows)
+
+            try:
+                try:
+                    _append_csv_rows(csv_path)
+                    self._log_success(f"Summary CSV appended to: {csv_path}")
+                except PermissionError:
+                    fallback_csv = os.path.join(
+                        report_dir, f"cbms_mv_summary_{daily_tag}_{time_tag}.csv"
+                    )
+                    _append_csv_rows(fallback_csv)
+                    self._log_warning(
+                        f"Daily CSV was locked (possibly open in Excel); saved run to spillover file: {fallback_csv}"
+                    )
+            except Exception as c_exc:
+                self._log_warning(f"Could not write summary CSV file: {c_exc}")
 
         self.lbl_footer_status.setText(f"Validation complete • {total_flagged_issues:,} issue(s) flagged")
 
@@ -11515,7 +11889,7 @@ class CbmsmvDialog(QDialog):
             else:
                 msg_lines.append(
                     f"Full validation was re-run to update the summary:\n"
-                    f"{total_flagged_issues:,} total issue(s) remaining across {total_output_layers} check(s)."
+                    f"{total_flagged_issues:,} total inconsistencies(s) remaining across {total_output_layers} check(s)."
                 )
             QMessageBox.information(
                 self,

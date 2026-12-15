@@ -55,7 +55,7 @@ class mv_2027_hp_1b_1101_o03_roof__invalid(QgsProcessingAlgorithm):
     def shortHelpString(self) -> str:
         return (
             "List of Datafiles with Matching bsn_geoid and Inconsistent Construction Materials\n \n"
-            "Construction Materials of households within the same building should be consistent.\n"
+            "Construction Materials (Building type, Roof, Outer Walls) of households within the same building should be consistent.\n"
         )
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None):
