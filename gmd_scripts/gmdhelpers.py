@@ -273,10 +273,10 @@ def add_prefix_to_layer_fields(layer, prefix="", context=None, feedback=None):
         raise
 
 
-def load_cbms_geojson(alg, parameters, param_name, context, feedback=None, prefix="sf_"):
+def load_cbms_geojson(alg, parameters, param_name, context, feedback=None, prefix="sf_", include_deleted=False):
     """Loads and validates a CBMS GeoJSON vector layer or source from algorithm parameters.
     Automatically prefixes all attribute fields with prefix (default: 'sf_') and ensures 'sf_fid' is present.
-    Filters out features marked with is_deleted == True.
+    Filters out features marked with is_deleted == True unless include_deleted=True.
     """
     if isinstance(feedback, str):
         prefix = feedback
@@ -303,28 +303,29 @@ def load_cbms_geojson(alg, parameters, param_name, context, feedback=None, prefi
         source = add_prefix_to_layer_fields(source, prefix=prefix, context=context, feedback=feedback)
 
     # Filter out features marked with is_deleted == True if is_deleted column exists
-    is_deleted_field = None
-    for fld in source.fields():
-        name_lower = fld.name().lower()
-        if name_lower in ("is_deleted", f"{prefix}is_deleted".lower()):
-            is_deleted_field = fld.name()
-            break
+    if not include_deleted:
+        is_deleted_field = None
+        for fld in source.fields():
+            name_lower = fld.name().lower()
+            if name_lower in ("is_deleted", f"{prefix}is_deleted".lower()):
+                is_deleted_field = fld.name()
+                break
 
-    if is_deleted_field:
-        source = processing.run(
-            "native:extractbyexpression",
-            {
-                "INPUT": source,
-                "EXPRESSION": (
-                    f'"{is_deleted_field}" IS NULL OR '
-                    f'("{is_deleted_field}" IS NOT TRUE AND '
-                    f'lower(to_string("{is_deleted_field}")) NOT IN (\'true\', \'1\', \'t\', \'yes\', \'deleted\'))'
-                ),
-                "OUTPUT": "memory:",
-            },
-            context=context,
-            feedback=feedback,
-        )["OUTPUT"]
+        if is_deleted_field:
+            source = processing.run(
+                "native:extractbyexpression",
+                {
+                    "INPUT": source,
+                    "EXPRESSION": (
+                        f'"{is_deleted_field}" IS NULL OR '
+                        f'("{is_deleted_field}" IS NOT TRUE AND '
+                        f'lower(to_string("{is_deleted_field}")) NOT IN (\'true\', \'1\', \'t\', \'yes\', \'deleted\'))'
+                    ),
+                    "OUTPUT": "memory:",
+                },
+                context=context,
+                feedback=feedback,
+            )["OUTPUT"]
 
     return source
 

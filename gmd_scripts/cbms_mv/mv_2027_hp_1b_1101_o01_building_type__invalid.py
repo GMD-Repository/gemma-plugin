@@ -122,7 +122,7 @@ class mv_2027_hp_1b_1101_o01_building_type__invalid(QgsProcessingAlgorithm):
                         "df_o01_building_type" IS NULL
                         OR trim(to_string("df_o01_building_type")) = ''
                         OR try(to_int("df_o01_building_type")) IS NULL
-                        OR try(to_int("df_o01_building_type")) != 9
+                        OR try(to_int("df_o01_building_type")) != 8
                     )
                 """,
                 "OUTPUT": "memory:",

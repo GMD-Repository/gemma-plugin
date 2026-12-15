@@ -116,7 +116,7 @@ class mv_2027_hp_1b_1101_bsn_geoid__invalid(QgsProcessingAlgorithm):
             {
                 "INPUT": json_data,
                 "EXPRESSION": """
-                    try(to_int("df_o01_building_type")) = 9 AND (
+                    try(to_int("df_o01_building_type")) = 8 AND (
                         "df_bsn_code" IS NULL
                         OR trim(to_string("df_bsn_code")) = ''
                         OR try(to_int("df_bsn_code")) IS NULL

@@ -277,8 +277,8 @@ _WORKFLOW_RULE_ORDER: Dict[str, Tuple[int, str]] = {
     "mv_2027_hp_1b_1101_o01_building_type__invalid": (234, "Phase 7: Cross-Dataset Sync"),
     "mv_2027_hp_1b_1101_o03_roof__invalid": (236, "Phase 7: Cross-Dataset Sync"),
     # Phase 8: Reference Layer Final Audit
-    "mv_2027_hp_4a_map_uuid__invalid": (240, "Phase 8: Reference Layer Audit"),
-    "mv_2027_hp_4a_bsn_geoid__invalid": (250, "Phase 8: Reference Layer Audit"),
+    "mv_2027_hp_4a_map_uuid__invalid": (250, "Phase 8: Reference Layer Audit"),
+    "mv_2027_hp_4a_bsn_geoid__invalid": (260, "Phase 8: Reference Layer Audit"),
 }
 
 
